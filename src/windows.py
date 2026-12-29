@@ -36,6 +36,9 @@ def run(root,source,prefix):
                 sid=f'{pid}_{prefix}{i:03d}_{j:02d}'
                 items.append([sid,b,c])
                 masks[sid]=t
+    render(dest,items,masks)
+
+def render(dest,items,masks):
     write(dest/'masked.json',items)
     np.savez_compressed(dest/'masks.npz',**masks)
     font=ImageFont.truetype('msyh.ttc',14)
