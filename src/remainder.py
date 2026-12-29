@@ -4,8 +4,8 @@ import numpy as np
 from PIL import Image,ImageDraw
 from scipy import ndimage as nd
 
-def make(m):
-    labs,n=nd.label(nd.maximum_filter(m,size=(9,9)),np.ones((3,3)))
+def make(m,size=9):
+    labs,n=nd.label(nd.maximum_filter(m,size=(size,size)),np.ones((3,3)))
     items=[]
     for i,(sy,sx) in enumerate(nd.find_objects(labs)):
         ink=(labs[sy,sx]==i+1)&m[sy,sx]
