@@ -36,6 +36,7 @@ def sheet(items,pages,out):
     canvas.save(out)
 
 def run():
+    Path('outputs').mkdir(exist_ok=True)
     pages=json.loads(Path('data/pages.json').read_text(encoding='utf8'))
     batch=[]
     db=connect()
