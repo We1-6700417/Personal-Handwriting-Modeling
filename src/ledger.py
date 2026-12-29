@@ -67,6 +67,13 @@ def build(dest):
             counts[item['character_type']]+=1
         covered=int(seen.sum())
         regions=list(pending(folder/'pass8',n,ink,seen,hints[str(n)]))
+        if not np.array_equal(ink,seen):
+            from .remainder import make
+            for j,(box,m) in enumerate(make(ink&~seen,3)):
+                claim(ink,seen,box,m)
+                regions.append(dict(region_id=f'{pid}_Q{j:04d}',annotation_status='pending',
+                             reason='additional_review',bounding_box=box,mask=pack(m),
+                             pixels=int(m.sum()),reviewer='algorithm'))
         if not np.array_equal(ink,seen):raise ValueError(f'{pid} unaccounted ink')
         write(dest/f'{pid}.json',dict(page=page,samples=samples,regions=regions))
         report.append(dict(page=pid,verified=len(samples),regions=len(regions),ink=int(ink.sum()),
