@@ -1,0 +1,12 @@
+data/
+outputs/
+*.log
+__pycache__/
+*.pyc
+.env
+提示词.md
+.cache/
+.venv/
+*.jpg
+*.png
+*.sqlite*
