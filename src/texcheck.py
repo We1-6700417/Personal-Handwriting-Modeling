@@ -2,8 +2,11 @@
 from .batch import folder,read,write,Path
 from PIL import Image, ImageDraw, ImageFont
 
-def run(root):
+def run(root,selection=None):
     if (root/'texcheck.json').exists():raise FileExistsError(root)
+    if selection:
+        index=read(folder/'class1'/'index.json')
+        chosen={index[i][0] for i in read(selection)}
     flags=[]
     for p in sorted(root.glob('MESO_*.json')):
         data=read(p)
@@ -12,8 +15,12 @@ def run(root):
             lines=Path(part['file']).read_text(encoding='utf-8-sig').splitlines()
             content+=''.join(lines[part['first']-1:part['last']])
         for r in data['samples']:
-            if r['character_type']=='han' and r['character_label'] not in content:
+            if (r['sample_id'] in chosen if selection else
+                r['character_type']=='han' and r['character_label'] not in content):
                 flags.append(r)
+    if selection:
+        root=folder/'secondlook'
+        root.mkdir(exist_ok=False)
     write(root/'texcheck.json',[r['sample_id'] for r in flags])
     font=ImageFont.truetype('msyh.ttc',16)
     last=None
@@ -38,4 +45,4 @@ def run(root):
 
 if __name__=='__main__':
     import sys
-    run(Path(sys.argv[1]))
+    run(*map(Path,sys.argv[1:]))
