@@ -3,6 +3,7 @@ import json
 import numpy as np
 from pathlib import Path
 from PIL import Image
+from .pixels import selected
 from .annotations import connect
 from .catalog import write
 from .meso import folder
@@ -18,8 +19,13 @@ def run():
         rows=list(db.execute('select * from confirmed where page_id=?',(pid,)))
         for r in rows:
             x,y,X,Y=json.loads(r['bounding_box'])
-            assert not (seen[y:Y,x:X]&a[y:Y,x:X]).any(),r['sample_id']
-            seen[y:Y,x:X]=True
+            part=selected(db,r['sample_id'],a[y:Y,x:X])
+            assert not (seen[y:Y,x:X]&part).any(),r['sample_id']
+            seen[y:Y,x:X]|=part
+        im=Image.fromarray(np.where(a&~seen,0,255).astype('uint8'))
+        im.save(folder/f'left{n}.png')
+        im.thumbnail((670,980))
+        im.save(folder/f'preview{n}.png')
         result.append(dict(page=pid,verified=len(rows),ink=int(a.sum()),covered=int((seen&a).sum()),
                            pending=db.execute("select count(*) from samples where page_id=? and annotation_status='pending'",(pid,)).fetchone()[0]))
     write(folder/'coverage.json',result)

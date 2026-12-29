@@ -12,6 +12,7 @@ def connect():
       preprocessing_version TEXT, reviewer TEXT, sha256 TEXT,
       CHECK(annotation_status!='verified' OR (length(coalesce(character_label,''))>0 AND reviewer!='algorithm')));
     CREATE VIEW IF NOT EXISTS confirmed AS SELECT * FROM samples WHERE annotation_status='verified';
+    CREATE TABLE IF NOT EXISTS masks(sample_id TEXT PRIMARY KEY,bits TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS history(at_time TEXT, old_row TEXT);
     """)
     return db
@@ -28,6 +29,8 @@ def put(db,page,sid,box,label='',status='pending',reviewer='algorithm'):
     if old:
         if reviewer=='algorithm': return
         if old['page_id']!=page['page_id']: raise ValueError(sid)
+        if old['bounding_box']!=json.dumps(box):
+            db.execute('delete from masks where sample_id=?',(sid,))
         db.execute('INSERT INTO history VALUES(current_timestamp,?)',(json.dumps(dict(old)),))
     db.execute('INSERT OR REPLACE INTO samples VALUES(?,?,?,?,?,?,?,?,?,?,?)',
         (sid,page['course_id'],page['page_id'],page['image_path'],label,kind,json.dumps(box),status,'1.0',reviewer,page['sha256']))
