@@ -21,7 +21,7 @@ def run(name='pass5',prefix='E'):
                 if not word or word.startswith('@'):
                     rest.append([sid,b,int(t.sum()),'small' if t.sum()<23 else 'unresolved'])
                     continue
-                if prefix=='F' and len(word)>1:
+                if prefix in ('F','H') and len(word)>1:
                     from .seams import separate
                     groups=separate(t,len(word))
                 else:
