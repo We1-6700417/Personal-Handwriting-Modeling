@@ -4,9 +4,9 @@ from .masks import partition
 from PIL import Image,ImageDraw,ImageFont
 import numpy as np
 
-def run():
-    root=folder/'pass5'
-    labels=read(Path('data/pass5.json'))
+def run(name='pass5',prefix='E'):
+    root=folder/name
+    labels=read(Path('data')/f'{name}.json')
     items=[]
     rest=[]
     for n,marks in labels.items():
@@ -16,12 +16,16 @@ def run():
             for i,b in enumerate(boxes):
                 x,y,X,Y=b
                 t=z[str(i)]
-                sid=f'{pid}_E{i:03d}'
+                sid=f'{pid}_{prefix}{i:03d}'
                 word=marks.get(str(i),'')
-                if not word:
+                if not word or word.startswith('@'):
                     rest.append([sid,b,int(t.sum()),'small' if t.sum()<23 else 'unresolved'])
                     continue
-                groups=partition(t,len(word)) if len(word)>1 else t
+                if prefix=='F' and len(word)>1:
+                    from .seams import separate
+                    groups=separate(t,len(word))
+                else:
+                    groups=partition(t,len(word)) if len(word)>1 else t
                 for j,c in enumerate(word):
                     m=groups==j+1
                     yy,xx=np.nonzero(m)
@@ -50,4 +54,4 @@ def run():
             if j%100==0:d.line((0,y,1280,y),fill='blue')
         a.save(root/f'e{start}.png')
     print(len(items),len(rest))
-if __name__=='__main__':run()
+if __name__=='__main__':run(*sys.argv[1:])
