@@ -91,3 +91,9 @@ M3 原型已拆分 1210 条图分支，680 条满足曲率估计条件，未推�
 
     python -m src.pca_model outputs/meso_math_v2 outputs/<新目录>
     python -m src.pca_plot outputs/<新目录>
+
+阶段五十一。复核 outputs/meso_pca_v2c/outliers.csv 中 |z|>10 的已确认样本。取至少 3 个特征越界的样本，加上每个特征 |z| 最大的 3 个，共 58 个，在 outputs/meso/pca_outliers54 逐格对照原位字框与精确掩膜。55 个标签与字形一致，极端值来自写法变体或特征伪影，如“于”底部闭合使 euler 偏离，“热”的四点底使骨架端点数激增，“区”“运”轮廓起伏使低频能量偏低。两处标签错误：MESO_002_J013_01 的掩膜是“动力学”的完整“动”，原标“力”，改为“动”；MESO_008_C003_11 的掩膜含“工”旁，原位是“做功”的“功”，原标“力”，改为“功”。写入 data/fix54.json，用 src.correct.apply 入库。
+
+两处掩膜污染。MESO_021_M019_00“不”的掩膜向左吞入了邻字“性”右侧未归属的笔画，branches 的 z 达 205，是全部样本中的最大值；MESO_013_L011_00“发”的掩膜底部混入了下划线。新增 src.replace_mask.py，用框内多边形与旧掩膜求交，只能减少像素，入库前检查与同页其他已确认掩膜无重叠，并以 put 记录历史。先以 --dry 输出新旧掩膜对比图，确认“不”左上角残留的“性”顶部笔画后调整多边形再入库。两例像素数分别由 1215 减到 452、由 1192 减到 1003。多边形记录在 data/shrink54.json。
+
+src.readiness 增加 mask_changes 参数，允许登记过的样本仅掩膜、框和像素数变化，标签、类型、split 和其他字段仍须与上一版一致，未登记的掩膜变化继续拦截。新冻结快照 data/meso_v2e 以 data/fix54.json 和 data/masks54.json 核对相对 meso_v2d 的差异，其余 7200 个样本逐字段一致。链路为 src.ledger、src.audit_ledger、src.proof、src.queue、src.snapshot、src.readiness、src.checkpoint。独立覆盖检查通过 9304 个样本与区域，重放得到 7268 条一致记录。7202 个样本、668 类，17 个训练页和 5 个测试页，跨至少两页 464 类、五页 227 类、十页 86 类。70 项测试通过。
