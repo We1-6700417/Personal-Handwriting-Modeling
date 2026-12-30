@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import numpy as np
 from PIL import Image, ImageDraw
+from scipy.ndimage import label
 from .batch import folder,read,write
 from .mathreview import decode
 from .freeze import digest
@@ -68,6 +69,25 @@ def cut(m,coords):
     return np.asarray(canvas)&m
 
 
+def combine(box,m,prior,component=None):
+    x,y,X,Y = box
+    l,t,h,b = prior['bounding_box']
+    a,v,A,V = min(x,l),min(y,t),max(X,h),max(Y,b)
+    whole = np.zeros((V-v,A-a),bool)
+    whole[y-v:Y-v,x-a:X-a] = m
+    view = whole[t-v:b-v,l-a:h-a]
+    old = decode(prior)
+    if component is not None:
+        cc,n = label(old,np.ones((3,3)))
+        if not 1<=component<=n:
+            raise ValueError(component)
+        old = cc==component
+    if (old & view).any():
+        raise ValueError('source pixels overlap')
+    view |= old
+    return a,v,whole
+
+
 def propose(root,source,notes):
     dest = folder/notes.stem
     dest.mkdir(exist_ok=False)
@@ -78,18 +98,25 @@ def propose(root,source,notes):
         path = root/(key[:8]+'.json')
         if digest(path)!=sha:
             raise ValueError(key)
-        r = next(t for t in read(path)['regions'] if t['region_id']==key)
-        x,y,_,_ = r['bounding_box']
+        data = read(path)
+        r = next(t for t in data['regions'] if t['region_id']==key)
         for j,(c,*p) in enumerate(ops):
+            x,y,_,_ = r['bounding_box']
+            prior = None
+            if p and isinstance(p[0],dict):
+                merge = p.pop(0)
+                sid = merge['merge']
+                prior = next(s for s in data['samples'] if s['sample_id']==sid)
             m = decode(r)
             if p and isinstance(p[0],str):
-                from scipy.ndimage import label
                 labels,n = label(m,np.ones((3,3)))
                 component = int(p.pop(0))
                 if not 1<=component<=n:
                     raise ValueError(component)
                 m = labels==component
             m = cut(m,p)
+            if prior:
+                x,y,m = combine(r['bounding_box'],m,prior,merge.get('component'))
             yy,xx = np.where(m)
             l,t,h,b = map(int,(xx.min(),yy.min(),xx.max()+1,yy.max()+1))
             sid = f'{key[:8]}_{notes.stem}_{i}_{j}'
