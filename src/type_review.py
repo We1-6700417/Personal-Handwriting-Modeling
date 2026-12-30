@@ -8,7 +8,7 @@ from .mathreview import decode
 from .freeze import digest
 
 
-def build(root,dest,kinds):
+def build(root,dest,kinds,selected=None):
     files = read(root/'checkpoint.json')['files']
     dest.mkdir(exist_ok=False)
     font = ImageFont.truetype('msyh.ttc',14)
@@ -19,6 +19,8 @@ def build(root,dest,kinds):
         data = read(path)
         im = Image.open(data['page']['image_path']).convert('L')
         for s in data['samples']:
+            if selected is not None and s['sample_id'] not in selected:
+                continue
             if s['character_type'] not in kinds:
                 continue
             if s['annotation_status']!='verified':
