@@ -10,14 +10,25 @@ from .windows import render
 from .focus import cut
 
 
-def prepare(root,source,selected,dest):
-    keys = read(source/'index.json')
+def prepare(root,source,selected,dest,retired=False):
+    if retired:
+        keys = read(source/'masked.json')
+        changes = read(root/'review_changes.json')
+        files = read(root/'checkpoint.json')['files']
+    else:
+        keys = read(source/'index.json')
     dest.mkdir(exist_ok=False)
     last = None
     tiles = {}
     meta = {}
     for j,i in enumerate(selected):
-        key,sha = keys[i]
+        if retired:
+            key,box,c = keys[i]
+            if changes.get(key)!=[c,'?']:
+                raise ValueError(key)
+            sha = files[key[:8]+'.json']
+        else:
+            key,sha = keys[i]
         pid = key[:8]
         if pid!=last:
             path = root/(pid+'.json')
@@ -32,7 +43,7 @@ def prepare(root,source,selected,dest):
                 ink[y:Y,x:X] |= decode(r)
             layer = Image.fromarray(ink)
             last = pid
-        x,y,X,Y = regs[key]['bounding_box']
+        x,y,X,Y = box if retired else regs[key]['bounding_box']
         a,b = (x+X)//2-100,(y+Y)//2-70
         box = a,b,a+200,b+140
         m = np.asarray(layer.crop(box))
@@ -77,7 +88,7 @@ def run(source,notes):
 
 
 if __name__=='__main__':
-    if sys.argv[1]=='prepare':
-        prepare(Path(sys.argv[2]),folder/sys.argv[3],read(Path(sys.argv[4])),folder/sys.argv[5])
+    if sys.argv[1] in ('prepare','retired'):
+        prepare(Path(sys.argv[2]),folder/sys.argv[3],read(Path(sys.argv[4])),folder/sys.argv[5],sys.argv[1]=='retired')
     else:
         run(folder/sys.argv[2],Path(sys.argv[3]))
