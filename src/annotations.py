@@ -17,14 +17,18 @@ def connect():
     """)
     return db
 
+def character_type(label):
+    return ('unknown' if not label else 'digit' if label.isdigit() else 'han' if '一'<=label<='鿿'
+            else 'greek' if 'Α'<=label<='ω' else 'latin' if label.isalpha() else 'symbol')
+
+
 def put(db,page,sid,box,label='',status='pending',reviewer='algorithm'):
     x,y,X,Y=box
     if not (0<=x<X<=page['width'] and 0<=y<Y<=page['height']):
         raise ValueError(box)
     if len(label)>1 or (status=='verified' and (not label or reviewer=='algorithm')):
         raise ValueError(label)
-    kind=('unknown' if not label else 'digit' if label.isdigit() else 'han' if '一'<=label<='鿿'
-          else 'greek' if 'Α'<=label<='ω' else 'latin' if label.isalpha() else 'symbol')
+    kind=character_type(label)
     old=db.execute('SELECT * FROM samples WHERE sample_id=?',(sid,)).fetchone()
     if old:
         if reviewer=='algorithm': return

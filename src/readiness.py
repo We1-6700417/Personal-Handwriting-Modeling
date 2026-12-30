@@ -5,6 +5,7 @@ from collections import defaultdict,Counter
 from .batch import read,write
 from .fractions import build
 from .freeze import freeze
+from .annotations import character_type
 
 
 def compare(prev, samples, changes):
@@ -22,14 +23,15 @@ def compare(prev, samples, changes):
                 if sid in by_id:
                     raise ValueError(sid)
                 continue
-            if len(b)!=1 or not ('一'<=a<='鿿' and '一'<=b<='鿿'):
-                raise ValueError('only same-type Han corrections supported')
+            if len(b)!=1:
+                raise ValueError('one character required')
+            expected['character_type'] = character_type(b)
             expected['character_label'] = b
         if by_id.get(sid)!=expected:
             raise ValueError(sid)
 
 
-def run(old,new,corrections=None):
+def run(old,new,corrections=None,extra_groups=None):
     changes = read(corrections) if corrections else {}
     groups = []
     labels = defaultdict(list)
@@ -50,6 +52,10 @@ def run(old,new,corrections=None):
             if g['page_id']==pid:
                 sides = [[lookup[sid] for sid,c in g[k]] for k in ('numerator','denominator')]
                 groups.append([pid,*g['bounding_box'],*(p[1] for p in g['approximate_bar']),*sides])
+        if extra_groups:
+            for page,*coords,upper,lower in read(extra_groups):
+                if page==pid:
+                    groups.append([pid,*coords,[lookup[k] for k in upper],[lookup[k] for k in lower]])
     if changes:
         raise ValueError(sorted(changes))
     if corrections:
