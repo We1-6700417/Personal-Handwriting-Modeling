@@ -1,0 +1,32 @@
+{
+  "source": "data/meso_v2h",
+  "seed": 59,
+  "split": "train",
+  "threshold": 155,
+  "sensitivity_thresholds": [145, 165],
+  "sample_review_per_type": 40,
+  "fourier": {
+    "legacy_n": 128,
+    "n": 512,
+    "comparison_n": [256, 512],
+    "legacy_orders": [2, 4, 8, 16, 32],
+    "orders": [1, 2, 4, 8, 16, 32, 64, 128]
+  },
+  "curvature": {
+    "step_px": 1.0,
+    "sigma_samples": [1.0, 1.5, 2.5],
+    "legacy_sigma": 1.5,
+    "min_length_px": 12.0,
+    "trim_samples": 3
+  },
+  "layout": {"bins": 32},
+  "statistics": {
+    "min_pages_primary": 5,
+    "min_samples_primary": 10,
+    "min_pages_high": 10,
+    "bootstrap_debug": 200,
+    "bootstrap_formal": 1000,
+    "clip": 5.0,
+    "curve_stratified_limit": 500
+  }
+}

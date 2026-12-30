@@ -121,3 +121,11 @@ data/meso_v2g 相对 v2f 仅增加这三个样本。确认 7264 个、673 类，
 本机 outputs/meso/scope59/index.html 按原区链接到 v2g，另有 review.csv 和 decisions.json。部分未采纳项采用同类归纳说明。复核依据为原位红色墨迹与候选掩膜，非自动标签。src.scope_audit 逐像素核对两次冻结快照，拦截范围外墨迹、旧样本丢笔、重复占用和未登记的变动。独立审计 9342 条，全库重放 7473 条一致，75 项测试通过。复验时指定新输出文件名。
 
     python -m src.scope_audit data/meso_v2g data/meso_v2h outputs/meso/scope59/decisions.json outputs/meso/scope59/recheck.csv
+
+阶段五十五（数学特征阶段 A）。运行编号 `20261231_011500`，根目录为 `outputs/meso_profile_v1/20261231_011500`，交接单为该目录下的 `reports/handoff.md`。逐项核验 meso_v2h 的冻结文件和 22 页原图 SHA-256，仅将 17 个训练页的 5561 个 verified 精确掩码写入白名单。留出 MESO_007、011、014、016、019 仅核验元数据，未分析特征。
+
+原有 75 项测试通过；后续模块合入后全套 136 项通过。frozen_analysis 成功 5561 例、失败 0 例，5502 例有可用曲率；9849 条外轮廓和 5393 条孔洞轮廓。独立检查通过全部掩膜和 15242 条频谱。外轮廓 2/4/8/16/32 阶重构误差中位数为 0.22978、0.09927、0.04054、0.01784、0.00851。固定种子 59 复算 16 例，掩膜、骨架、数值特征和频谱全部一致。
+
+旧版跨页统计有 175 类、1571 项。旧版 PCA 使用 4063 例，PC1/PC2 解释 0.29984/0.14249，仅作历史对照。原生视觉检查基线例图、PCA 载荷图和页面散点图；后者近原点页号有重叠，已记录。
+
+断点为 A 已通过，下一步运行 EXP01。恢复命令为 `python -m src.profile_run resume outputs/meso_profile_v1/20261231_011500`，随后在新实验目录运行 `python -m src.profile_experiments exp01 outputs/meso_profile_v1/20261231_011500`。所有运行产物保留本机，不推送原始图、数组或样本级表。
