@@ -14,7 +14,6 @@ def sheets(root,name):
     for path in sorted(root.glob('MESO_*.json')):
         data=read(path)
         page=path.stem
-        im=Image.open(data['page']['image_path']).convert('L')
         pending=np.asarray(Image.open(path.with_suffix('.png')))[:,:,0]==213
         for r in data['regions']:
             x,y,X,Y=r['bounding_box']
@@ -44,6 +43,14 @@ def sheets(root,name):
         out.save(dest/f'd{start}.png')
     print(len(items))
 
+def select(mask,points):
+    if len(points)<4 or len(points)%2:raise ValueError(points)
+    t=Image.new('1',(220,160))
+    d=ImageDraw.Draw(t)
+    if len(points)==4:d.rectangle(points,fill=1)
+    else:d.polygon(points,fill=1)
+    return np.asarray(t)&mask
+
 def extract(root,source,notes):
     dest=folder/notes.stem
     dest.mkdir(exist_ok=False)
@@ -57,11 +64,7 @@ def extract(root,source,notes):
             cache[page]=np.asarray(Image.open(root/(page+'.png')))[:,:,0]==213
         for j,op in enumerate(ops):
             c,*points=op
-            t=Image.new('1',(220,160))
-            d=ImageDraw.Draw(t)
-            if len(points)==4:d.rectangle(points,fill=1)
-            else:d.polygon(points,fill=1)
-            m=np.asarray(t)&np.asarray(Image.fromarray(cache[page]).crop((a,b,a+220,b+160)))
+            m=select(np.asarray(Image.fromarray(cache[page]).crop((a,b,a+220,b+160))),points)
             y,x=np.where(m)
             if not len(x):continue
             l,u,r,v=map(int,(x.min(),y.min(),x.max()+1,y.max()+1))
