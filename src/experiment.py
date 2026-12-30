@@ -17,13 +17,13 @@ def save(name,rows):
         w.writeheader()
         w.writerows(rows)
 
-def analyze(meta,gray,issues):
+def analyze(meta,gray,issues,*,exact_mask=None,dest=out):
     sid=meta['sample_id']
-    mask=gray<155
+    mask=gray<155 if exact_mask is None else exact_mask
     f,rings=measure(mask)
     g,paths,sk,dist=trace(mask)
     row={**meta,**f,**g}
-    for cutoff in (135,175):
+    for cutoff in ((135,175) if exact_mask is None else ()):
         alt=gray<cutoff
         if not alt.any():
             issues.append([sid,cutoff,'empty threshold'])
@@ -31,7 +31,11 @@ def analyze(meta,gray,issues):
         altf={**measure(alt)[0],**trace(alt)[0]}
         for k in ('components','holes','endpoints'):
             row[k+str(cutoff)]=altf[k]
-    arrays=dict(gray=gray,sk=sk,width=2*dist*sk)
+    arrays=dict(sk=sk,width=2*dist*sk)
+    if exact_mask is None:
+        arrays['gray']=gray
+    else:
+        arrays['mask']=mask
     spectra=[]
     for i,(depth,parent,p) in enumerate(rings):
         arrays[f'ring{i}']=p
@@ -59,7 +63,7 @@ def analyze(meta,gray,issues):
     row.update(usable=len(ks),median_abs_k=np.median(abs(k)) if ks else None,
                min_k=k.min() if ks else None,max_k=k.max() if ks else None,
                sign_changes=sum(int(np.sum(a[1:]*a[:-1]<0)) for a in ks))
-    np.savez_compressed(out/'arrays'/f'{sid}.npz',**arrays)
+    np.savez_compressed(dest/'arrays'/f'{sid}.npz',**arrays)
     return row,spectra
 
 def run():
