@@ -30,6 +30,8 @@ python -m src.validate
 
 ## MESO v2h 数学特征实验
 
+下一轮见 [M5 数学特征研究技术路线](docs/M5数学特征研究技术路线.md)。第 1 节列出输入和目录，第 3–7 节规定各实验方法与验收，第 8 节说明开发和续跑，第 9 节可直接复制为长任务指令。
+
 当前训练研究使用 `data/meso_v2h` 和 `configs/meso_profile_v1.json`。每次运行必须使用新的独立目录，旧阶段通过后用 `resume` 校验，不能覆盖已有实验。
 
 ```powershell
