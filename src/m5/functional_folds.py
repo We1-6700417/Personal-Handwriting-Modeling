@@ -13,20 +13,38 @@ def rng(*parts):
     return np.random.default_rng(np.random.SeedSequence([59, 15, *parts]))
 
 
-def solve(k, g, closed, train, random, audit=True):
-    """No observed values outside train influence fitting, including loop phases."""
+def solve(k, g, closed, train, random, audit=True, reference=None):
+    """No observed values outside train influence fitting, including loop phases.
+
+    A fold chooses one loop reference at 128 points and passes the same segment
+    to every grid. This prevents a grid-dependent sign or phase convention.
+    """
     alignment = {}
+    selected = None
     if closed:
         t = np.flatnonzero(train)
-        rep, members, losses = fm.medoid(k[t], g.page_id.values[t], random)
-        alignment = dict(reference=g.segment_id.iloc[t[rep]],
-                         members=g.segment_id.iloc[t[members]].tolist(),
-                         losses=losses.tolist())
-        distance, reverse, shift, ties = fm.align(k[t[rep]], k, True)
+        if reference is None:
+            rep, members, losses = fm.medoid(k[t], g.page_id.values[t], random)
+            selected = t[rep]
+            member_ids = t[members]
+            selection_losses = losses
+        else:
+            matches = np.flatnonzero(g.segment_id.values == reference)
+            if len(matches) != 1 or not train[matches[0]]:
+                raise ValueError("reference outside training fold")
+            selected = matches[0]
+            member_ids = np.flatnonzero(train)
+            selection_losses = None
+        reference_id = g.segment_id.iloc[selected]
+        distance, reverse, shift, ties = fm.align(k[selected], k, True)
         usable = ties == 1
         transformed = np.where(reverse[:, None], fm.reversed_k(k, True), k)
         index = (np.arange(k.shape[1]) - shift[:, None]) % k.shape[1]
         transformed = np.take_along_axis(transformed, index, axis=1)
+        alignment = dict(reference=reference_id,
+                         members=g.segment_id.iloc[member_ids].tolist(),
+                         losses=(selection_losses if selection_losses is not None
+                                 else distance[member_ids]).tolist())
     else:
         reverse = g.reverse_chord.values == 1
         shift = np.zeros(len(g), dtype=int)
@@ -41,9 +59,8 @@ def solve(k, g, closed, train, random, audit=True):
         p = fm.balanced(training.page_id, training.sample_id)
         model = fm.fit(transformed[fit_rows], p, closed, audit=audit)
         if closed:
-            model["reference"] = k[t[rep]]
+            model["reference"] = k[selected]
     return model, transformed, usable, reverse, shift, ties, distance, alignment
-
 
 def losses(actual, predicted, w, closed, theta=None, truth=None, native=None):
     """Original-K drift, direct errors, and increments relative to K integration."""
@@ -136,10 +153,19 @@ def fold_data(f, data, fold, target):
         tr = g.page_id.values != fold
         if not tr.any():
             continue
+        reference = None
+        if closed:
+            k128 = data["K128"][g.index_global]
+            rep, members, losses = fm.medoid(k128[tr], g.page_id.values[tr], rng(seed, 128))
+            selected = np.flatnonzero(tr)[rep]
+            reference = g.segment_id.iloc[selected]
+            settings["closed_reference"] = dict(reference=reference,
+                members=g.segment_id.iloc[np.flatnonzero(tr)[members]].tolist(),
+                losses=losses.tolist(), grid=128)
         for n in GRIDS:
             prefix = f"{'closed' if closed else 'open'}_{n}"
             k = data[f"K{n}"][g.index_global]
-            model, x, ok, rev, off, ties, d, align = solve(k, g, closed, tr, rng(seed, n))
+            model, x, ok, rev, off, ties, d, align = solve(k, g, closed, tr, rng(seed, n), reference=reference)
             alignment.append(g[["segment_id", "sample_id", "method", "scale", "closed"]].assign(
                 fold=fold, n_grid=n, training=tr.astype(int), reverse=rev.astype(int), shift=off,
                 ties=ties, usable=ok.astype(int), min_L2=d))

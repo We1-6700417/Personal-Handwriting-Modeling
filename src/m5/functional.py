@@ -669,7 +669,7 @@ def plot_replay(out, functions, data, recon, scores):
         bottom.plot(path.real, path.imag, color="#0059e6", lw=1.2, label="重构 K 回放")
         bottom.plot(truth[0].real, truth[0].imag, "o", color="#d02614", ms=4)
         bottom.set_aspect("equal")
-        bottom.set_xlabel("(r−r₀)/L")
+        bottom.set_xlabel(r"$(r-r_0)/L$")
         bottom.set_title(f"位置RMSE={row.position_rmse:.4f}  原始={row.original_position_rmse:.4f}"
                          + (f"  缺口={row.closure_gap:.4f}" if closed else ""), fontsize=9)
         if c == 0:
@@ -680,7 +680,7 @@ def plot_replay(out, functions, data, recon, scores):
                             basis=f"models/{fold}/basis.npz", array=f"arrays/{seg.page_id}.npz"))
     for z, _ in cache.values():
         z.close()
-    fig.suptitle("EXP15 留页曲率函数与中心线回放（统一初值 θ₀、r₀；闭环为训练 medoid 相位）", fontsize=12)
+    fig.suptitle(r"EXP15 留页曲率函数与中心线回放（统一初值 $\theta_0$、$r_0$；闭环为训练 medoid 相位）", fontsize=12)
     fig.tight_layout()
     figure(out, fig, "curve_replay",
            [out / "tables/reconstruction.csv", out / "tables/functions.csv"],
@@ -822,6 +822,12 @@ def run(root, base, pilot=False):
         (out / d).mkdir(parents=True, exist_ok=True)
     pd.DataFrame([], columns=FAILED).to_csv(out / "tables/failed.csv", index=False)
     seg, matches = stage_inputs(root, a)
+    if pilot:
+        pilot_segments = root / "tmp/a_reliability/pilot/tables/segments.csv"
+        require(pilot_segments.is_file(), "A pilot segment whitelist missing")
+        pilot_ids = set(read_frame(pilot_segments).sample_id)
+        seg = seg[seg.sample_id.isin(pilot_ids)].copy()
+        require(len(seg) > 0, "pilot has no exact segments")
     floor = float(load(base / "exp06_curvature/noise_floor.json")["1.5"]["deadband"])
     refits = 20 if pilot else int(config["refits"])
     draws = 200 if pilot else int(config["bootstrap"])

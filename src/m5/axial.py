@@ -60,7 +60,7 @@ def log_density(theta, mu, k):
     return k*(np.cos(2*(theta-mu))-1)-np.log(PI*i0e(k))
 
 
-def fit(theta, weight, components=2, iterations=150):
+def fit(theta, weight, components=2, iterations=2000):
     """Weighted EM. Input angles are the centres of full-domain quadrature bins."""
     w = weight / weight.sum()
     z = np.exp(2j*theta)
@@ -71,7 +71,7 @@ def fit(theta, weight, components=2, iterations=150):
         lp = log_density(theta[:, None], mu, k)+np.log(mix)
         total = np.logaddexp.reduce(lp, axis=1)
         ll = float(np.sum(w*total))
-        if abs(ll-previous) < 1e-10:
+        if abs(ll-previous) < 1e-12:
             converged = True
             break
         previous = ll
