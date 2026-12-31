@@ -207,10 +207,6 @@ def prepare_experiment(run, name):
         "config_sha256": digest(Path(run) / "config.json"),
         "started_utc": datetime.now().astimezone().isoformat(),
     })
-    table(destination / "tables/failed.csv", [],
-          ["sample_id", "stage", "reason", "affects_downstream"])
-    table(destination / "tables/exceptions.csv", [],
-          ["sample_id", "kind", "description", "action"])
     return destination
 
 
@@ -232,9 +228,12 @@ def finish_experiment(run, destination, checks, input_files=()):
     code = []
     for path in sorted((Path(__file__).parent).glob("profile_*.py")):
         code.append({"path": path.name, "sha256": digest(path)})
+    previous_inputs = []
+    if (destination / "done.json").is_file():
+        previous_inputs = read(destination / "done.json").get("inputs", [])
     write_json(destination / "done.json", {
         "status": "passed", "finished_utc": datetime.now().astimezone().isoformat(),
-        "config_sha256": digest(run / "config.json"), "inputs": inputs,
+        "config_sha256": digest(run / "config.json"), "inputs": inputs or previous_inputs,
         "outputs": outputs, "code": code, "git": git_state(),
     })
     progress = read(run / "progress.json")
@@ -243,6 +242,32 @@ def finish_experiment(run, destination, checks, input_files=()):
     progress["last_passed"] = destination.name
     write_json(run / "progress.json", progress)
     print(f"finished {destination.name}: {len(outputs)} files")
+
+
+def record_visual_review(run, experiment, stage, rows, summary):
+    """Attach native inspection evidence without changing numerical outputs."""
+    run, destination = Path(run), Path(run) / experiment
+    if not (destination / "done.json").is_file():
+        raise ValueError("experiment must pass before visual review")
+    table(run / "checks" / stage / "visual_review.csv", rows)
+    checks = read(destination / "checks.json")
+    checks["native_visual_review"] = summary
+    checks["visual_review_rows"] = len(rows)
+    write_json(destination / "checks.json", checks)
+    write_json(run / "checks" / f"{stage}.json", {
+        "status": summary, "experiment": experiment, "rows": len(rows),
+        "evidence": f"checks/{stage}/visual_review.csv"})
+    for row in rows:
+        path = destination / row["file"]
+        provenance = path.with_suffix(".json")
+        if provenance.is_file():
+            data = read(provenance)
+            data["native_visual_review"] = summary
+            data["visual_issue"] = row.get("issues", "")
+            write_json(provenance, data)
+    with (destination / "report.md").open("a", encoding="utf-8") as stream:
+        stream.write(f"\n## 原生视觉复核\n\n{summary}。逐项记录见运行目录 `checks/{stage}/visual_review.csv`。\n")
+    finish_experiment(run, destination, checks)
 
 
 def log_command(run, command, code, log=None):

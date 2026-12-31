@@ -28,6 +28,34 @@ python -m src.validate
 
 本机已保留 data/reviewed.json。在空数据库复现时，先建立 pages.json 和候选，用 python -m src.snapshot --restore 代替重新标注和导出。恢复会覆盖同 ID 记录。不可在仍有未导出修改的库中执行。图例固定选择 8、流、力、α 各首例。分析仅查 confirmed。验证器检查本试验集的边界、分组、摘要、频谱及隔离重放。使用 features.csv 中的 ID 读取当前数组，勿扫描旧输出混入新批次。
 
+## MESO v2h 数学特征实验
+
+当前训练研究使用 `data/meso_v2h` 和 `configs/meso_profile_v1.json`。每次运行必须使用新的独立目录，旧阶段通过后用 `resume` 校验，不能覆盖已有实验。
+
+```powershell
+python -m src.profile_run init outputs/meso_profile_v1/<run_id> --config configs/meso_profile_v1.json
+python -m src.profile_experiments baseline outputs/meso_profile_v1/<run_id>
+python -m src.profile_experiments exp01 outputs/meso_profile_v1/<run_id>
+python -m src.profile_experiments exp02 outputs/meso_profile_v1/<run_id>
+python -m src.profile_experiments exp03 outputs/meso_profile_v1/<run_id>
+python -m src.profile_experiments exp04 outputs/meso_profile_v1/<run_id>
+python -m src.profile_experiments exp05 outputs/meso_profile_v1/<run_id>
+python -m src.profile_experiments exp06 outputs/meso_profile_v1/<run_id>
+python -m src.profile_experiments exp07 outputs/meso_profile_v1/<run_id>
+python -m src.profile_experiments exp08 outputs/meso_profile_v1/<run_id>
+python -m src.profile_experiments exp09 outputs/meso_profile_v1/<run_id>
+python -m src.profile_experiments exp10 outputs/meso_profile_v1/<run_id>
+python -m src.profile_experiments exp11 outputs/meso_profile_v1/<run_id>
+python -m src.profile_experiments exp12 outputs/meso_profile_v1/<run_id>
+python -m src.profile_experiments exp14 outputs/meso_profile_v1/<run_id>
+python -m src.profile_index finalize outputs/meso_profile_v1/<run_id>
+python -m src.profile_run resume outputs/meso_profile_v1/<run_id>
+```
+
+若基线已按旧入口运行，可用 `python -m src.profile_run adopt <run_id>` 为既有运行补齐输入白名单与元数据。`baseline` 仅接受该次运行已存在的基线产物。实验以 `done.json` 中的配置、代码和产物哈希为断点，视觉复核写入 `checks/<实验>/visual_review.csv`。后续实验的调度入口随对应模块一起交付，未实现的实验会明确报错，不生成空结果。
+
+恢复时不要机械重跑整段命令。先执行 `resume`，再从 `progress.json` 中第一个没有 `done.json` 的实验继续。失败现场移入同一运行的 `tmp/<实验>_attemptNN/`，不得覆盖。EXP14 只生成训练页探索版画像与封版方案，不执行留出验证，也不创建 EXP13 目录。
+
 ## 特征字典
 
 - geometry 按二值前景统计面积 A、紧包围盒宽高比、像素均值重心、二阶中心矩矩阵最大特征方向（模 π）、OpenCV 七个 Hu 矩。轮廓树深度奇数为孔，偶数为外轮廓。Euler 数为区域数减孔数。P 为所有边界像素中心折线的闭合总长，复杂度 P²/(4πA)。
