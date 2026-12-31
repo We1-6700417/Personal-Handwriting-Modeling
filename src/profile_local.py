@@ -92,6 +92,38 @@ def compare_scale_curves(scales):
                        for sigma in scales}}
 
 
+def plot_frenet(destination, examples, masks, source_arrays):
+    """Render the six prespecified examples without recomputing their curves."""
+    from matplotlib.lines import Line2D
+    fig, axes = plt.subplots(2, 3, figsize=(14, 8))
+    for axis, row in zip(axes.ravel(), examples[:6]):
+        prepared = load_prepared(source_arrays[row["sample_id"]], row["branch_id"])
+        valid = prepared["valid"]
+        stride = max(1, len(valid) // 12)
+        indices = np.flatnonzero(valid)[::stride]
+        points = prepared["points"][indices]
+        mask = masks[row["sample_id"]]
+        axis.imshow(mask, cmap="gray_r", origin="lower",
+                    extent=(-.5, mask.shape[1] - .5, -mask.shape[0] + .5, .5))
+        axis.quiver(points[:, 0], points[:, 1], prepared["tangent"][indices, 0],
+                    prepared["tangent"][indices, 1], angles="xy", scale_units="xy",
+                    scale=1/12, width=.004, color="#1f77b4", label="T")
+        axis.quiver(points[:, 0], points[:, 1], prepared["normal"][indices, 0],
+                    prepared["normal"][indices, 1], angles="xy", scale_units="xy",
+                    scale=1/12, width=.004, color="#d62728", label="N")
+        axis.set_title(f"{row['sample_id']} / {row['branch_id']}", fontsize=7)
+        axis.set_axis_off()
+    fig.suptitle("Frenet tangent (blue) and normal (red); arrow length 12 px", y=.995)
+    fig.legend(handles=[
+        Line2D([0], [0], color="#1f77b4", lw=1.5, label="T tangent"),
+        Line2D([0], [0], color="#d62728", lw=1.5, label="N normal"),
+    ], loc="upper center", bbox_to_anchor=(.5, .955), ncol=2, frameon=False)
+    fig.tight_layout(rect=(0, 0, 1, .90))
+    save_figure(fig, destination / "figures/frenet.png", {
+        "samples": [{"sample_id": row["sample_id"], "branch_id": row["branch_id"]} for row in examples[:6]],
+        "arrows": "at most 12 valid samples per branch; 12 px arrow length; display direction is not writing order"})
+
+
 def run06(run):
     run = Path(run)
     destination = prepare_experiment(run, "exp06_curvature")
@@ -280,34 +312,7 @@ def run06(run):
         "samples": [{"sample_id": row["sample_id"], "branch_id": row["branch_id"]} for row in examples],
         "selection": "seed 59 within character type; valid primary-scale branches",
         "coordinate_transform": "math=(x,-y); display inverse=(x,-y)"})
-    fig, axes = plt.subplots(2, 3, figsize=(14, 8))
-    for axis, row in zip(axes.ravel(), examples[:6]):
-        prepared = load_prepared(source_arrays[row["sample_id"]], row["branch_id"])
-        valid = prepared["valid"]
-        stride = max(1, len(valid) // 12)
-        indices = np.flatnonzero(valid)[::stride]
-        points = prepared["points"][indices]
-        mask = masks[row["sample_id"]]
-        axis.imshow(mask, cmap="gray_r", origin="lower",
-                    extent=(-.5, mask.shape[1] - .5, -mask.shape[0] + .5, .5))
-        axis.quiver(points[:, 0], points[:, 1], prepared["tangent"][indices, 0],
-                    prepared["tangent"][indices, 1], angles="xy", scale_units="xy",
-                    scale=1/12, width=.004, color="#1f77b4", label="T")
-        axis.quiver(points[:, 0], points[:, 1], prepared["normal"][indices, 0],
-                    prepared["normal"][indices, 1], angles="xy", scale_units="xy",
-                    scale=1/12, width=.004, color="#d62728", label="N")
-        axis.set_title(f"{row['sample_id']} / {row['branch_id']}", fontsize=7)
-        axis.set_axis_off()
-    fig.suptitle("Frenet tangent (blue) and normal (red); scale bars are quiver keys")
-    fig.tight_layout()
-    first_axis = axes.ravel()[0]
-    first_axis.quiverkey(first_axis.collections[0], X=.2, Y=1.12, U=12,
-                         label="T = 12 px", labelpos="E", coordinates="axes")
-    first_axis.quiverkey(first_axis.collections[1], X=.65, Y=1.12, U=12,
-                         label="N = 12 px", labelpos="E", coordinates="axes")
-    save_figure(fig, destination / "figures/frenet.png", {
-        "samples": [{"sample_id": row["sample_id"], "branch_id": row["branch_id"]} for row in examples[:6]],
-        "arrows": "at most 12 valid samples per branch; display direction is not writing order"})
+    plot_frenet(destination, examples, masks, source_arrays)
     fig, axes = plt.subplots(3, 4, figsize=(14, 9))
     for axis, row in zip(axes.ravel(), examples):
         sid, bid = row["sample_id"], row["branch_id"]
@@ -424,8 +429,11 @@ def run07(run):
         raise ValueError("EXP06 must pass first")
     index_rows = read_table(run / "exp06_curvature/tables/array_index.csv")
     branch_rows = read_table(run / "exp06_curvature/tables/branch_metrics.csv")
+    branch_rows = [row for row in branch_rows if row["scale_kind"] == "fixed"
+                   and float(row["sigma"]) == PRIMARY]
     metadata = {(row["sample_id"], row["branch_id"]): row for row in branch_rows}
     orientation, histograms, sensitivity, samples, failures = [], [], [], [], []
+    orientation_exceptions = []
     orientation_by_sid = defaultdict(list)
     for item in index_rows:
         sid = item["sample_id"]
@@ -450,7 +458,7 @@ def run07(run):
                     selected = weights > 0
                     angles = np.arctan2(prepared["tangent"][selected, 1],
                                         prepared["tangent"][selected, 0]) % np.pi
-                    values.update(direction_window_metrics(angles[selected], weights[selected]))
+                    values.update(direction_window_metrics(angles, weights[selected]))
                     values["valid_arc_length"] = float(arc_weight)
                     key = f"branch{bid}_hist_b{bins}_o{offset}"
                     arrays[key] = histogram
@@ -486,6 +494,11 @@ def run07(run):
                                   if branch_orientation else None)
                 samples.append({**identity(meta), "representative_branch_id":
                                 representative["branch_id"] if representative else None, **aggregated})
+            else:
+                orientation_exceptions.append({
+                    "sample_id": sid, "kind": "no_usable_primary_branch",
+                    "description": "EXP06 provides no valid primary branch for this sample",
+                    "action": "exclude this sample from orientation; retain upstream status"})
             array_path = destination / "arrays" / f"{sid}.npz"
             np.savez_compressed(array_path, **arrays)
     table(destination / "tables/orientation.csv", orientation)
@@ -505,7 +518,8 @@ def run07(run):
         label_page.append(row)
     table(destination / "tables/label_page.csv", label_page)
     table(destination / "tables/failed.csv", failures, ["sample_id", "stage", "reason", "affects_downstream"])
-    table(destination / "tables/exceptions.csv", [], ["sample_id", "kind", "description", "action"])
+    table(destination / "tables/exceptions.csv", orientation_exceptions,
+          ["sample_id", "kind", "description", "action"])
     plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
     plt.rcParams["axes.unicode_minus"] = False
     rng = np.random.default_rng(59)
@@ -525,13 +539,15 @@ def run07(run):
             histogram = data[f"branch{bid}_hist_b18_o0.0"]
             edges = data[f"branch{bid}_hist_b18_o0.0_edges"]
         axis.bar(edges[:-1], histogram, width=np.diff(edges), align="edge")
+        axis.set_yticklabels([])
         axis.set_title(f"{row['sample_id']}\n{row['character_label']}", fontsize=7)
     fig.suptitle("Primary branch tangent histograms; undirected modulo pi")
     fig.tight_layout()
     save_figure(fig, destination / "figures/rose.png", {
         "samples": [{"sample_id": row["sample_id"], "branch_id": row["representative_branch_id"]} for row in chosen],
         "selection": "up to 3 samples per type, seed 59; branch with greatest valid arc per sample",
-        "aggregation": "branch arc length", "angle": "tangent modulo pi"})
+        "aggregation": "branch arc length", "angle": "tangent modulo pi",
+        "radial_scale": "automatic per subplot; radial tick labels suppressed"})
     pages = sorted({row["page_id"] for row in samples})
     candidates = ["流", "0", "2", "的", "中"]
     matrix = np.full((len(candidates), len(pages)), np.nan)
@@ -567,14 +583,17 @@ def run07(run):
     axis.scatter([row["page_id"][-2:] for row in valid_pages],
                  np.degrees([row["resultant_weighted_direction_rad"] for row in valid_pages]),
                  c=[row["median_resultant_2"] for row in valid_pages], cmap="viridis")
-    axis.set(ylabel="direction / degree (mod pi)", title="Page direction summaries; no skew correction applied")
+    figure_colorbar = fig.colorbar(axis.collections[0], ax=axis)
+    figure_colorbar.set_label("median |M2|")
+    axis.set(xlabel="training page", ylabel="direction / degree (mod pi)",
+             title="Page direction summaries; no skew correction applied")
     fig.tight_layout()
     save_figure(fig, destination / "figures/page_offsets.png", {
         "source": "exp07_orientation/tables/page_offsets.csv",
         "interpretation": "page summaries may include content, scanning and sampling differences"})
     report = f"""# EXP07 方向统计
 
-主方向分支 {len(orientation)} 条，样本方向汇总 {len(samples)} 例，无有效弧段 {len(failures)} 条。18/36 箱和半箱偏移的对照保存在 `angle_sensitivity.csv`。
+主方向分支 {len(orientation)} 条，样本方向汇总 {len(samples)} 例，无可用主分支 {len(orientation_exceptions)} 例，有效分支内的弧段失败 {len(failures)} 条。18/36 箱和半箱偏移的对照保存在 `angle_sensitivity.csv`。
 横竖附近各 ±20° 的条件方向、条件合向量及覆盖率单独保存；它们只作预设探索，未用于校正主方向。
 每字先按弧长汇总，页内同标签等样本权、跨页等页权在 EXP12 实施。合向量过弱时不报告主方向，角差按模 π 最短差计算。
 
@@ -583,6 +602,7 @@ def run07(run):
     (destination / "report.md").write_text(report, encoding="utf-8")
     checks = {"status": "passed", "branch_config_rows": len(histograms),
               "primary_branches": len(orientation), "sample_rows": len(samples),
+              "samples_without_orientation": len(orientation_exceptions),
               "orientation_sha256": digest(destination / "tables/orientation.csv")}
     finish_experiment(run, destination, checks, [run / "exp06_curvature/tables/array_index.csv"])
 
@@ -594,6 +614,10 @@ def run08(run):
         raise ValueError("EXP06 must pass first")
     index_rows = read_table(run / "exp06_curvature/tables/array_index.csv")
     branch_rows = read_table(run / "exp06_curvature/tables/branch_metrics.csv")
+    branch_rows = [row for row in branch_rows if row["scale_kind"] == "fixed"
+                   and float(row["sigma"]) == PRIMARY]
+    for row in branch_rows:
+        row["raw_length"] = float(row["raw_length"])
     metadata = {(row["sample_id"], row["branch_id"]): row for row in branch_rows}
     source_branches = {(row["sample_id"], row["branch_id"]): row
                        for row in read_table(run / "exp05_topology/tables/branches.csv")}
@@ -712,6 +736,10 @@ def run09(run):
     index_rows = read_table(run / "exp06_curvature/tables/array_index.csv")
     index_by_sid = {row["sample_id"]: row for row in index_rows}
     branch_rows = read_table(run / "exp06_curvature/tables/branch_metrics.csv")
+    branch_rows = [row for row in branch_rows if row["scale_kind"] == "fixed"
+                   and float(row["sigma"]) == PRIMARY]
+    for row in branch_rows:
+        row["raw_length"] = float(row["raw_length"])
     metadata = {(row["sample_id"], row["branch_id"]): row for row in branch_rows}
     widths, correlations, failures = [], [], []
     for meta, mask in iter_training(run):

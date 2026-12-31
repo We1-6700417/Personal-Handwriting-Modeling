@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -104,6 +105,30 @@ class CurveAlignmentTests(unittest.TestCase):
         self.assertEqual(len(first), 31)
         self.assertEqual(len({row["page_id"] for row in first}), 3)
 
+    def test_stratified_limit_does_not_drop_late_pages(self):
+        rows = []
+        for page in range(20):
+            for label in range(10):
+                for repeat in range(3):
+                    rows.append({"sample_id": f"S{page}_{label}_{repeat}", "branch_id": 0,
+                                 "page_id": f"P{page:02d}", "character_label": str(label),
+                                 "stratum": f"P{page:02d}|{label}"})
+        chosen = stratified_selection(rows, 100, 59)
+        counts = Counter(row["page_id"] for row in chosen)
+        self.assertEqual(len(chosen), 100)
+        self.assertEqual(set(counts), {f"P{page:02d}" for page in range(20)})
+        self.assertTrue(all(value == 5 for value in counts.values()))
+
+    def test_control_statistics_keeps_empty_cluster_shapes(self):
+        features = np.array([[0., 1.], [2., 3.]])
+        controls = np.zeros((2, 4, 2))
+        arrays = _control_statistics(features, np.array([0, 0]), controls, 2)
+        self.assertEqual(arrays["cluster1_mean"].shape, (2,))
+        self.assertEqual(arrays["cluster1_covariance"].shape, (2, 2))
+        self.assertEqual(arrays["cluster1_control_mean"].shape, (4, 2))
+        self.assertEqual(arrays["cluster1_control_covariance"].shape, (8, 8))
+        self.assertTrue(np.isnan(arrays["cluster1_control_covariance"]).all())
+
     def test_normal_band_collapses_for_constant_curve(self):
         points = resample_arc(curved_line())
         lower, upper, normal = _normal_bands(points, np.array([points, points]))
@@ -150,12 +175,12 @@ class CurveFamilyRunTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             for name in ("inputs", "exp05_topology/tables", "exp05_topology/arrays",
-                         "exp06_curvature/arrays",
+                         "exp06_curvature/tables", "exp06_curvature/arrays",
                          "exp08_bending/tables"):
                 (root / name).mkdir(parents=True)
             write_json(root / "config.json", {"seed": 59, "statistics": {"curve_stratified_limit": 500}})
             write_json(root / "progress.json", {"last_passed": "EXP08", "failed": [], "completed": []})
-            metadata, branches, energy = [], [], []
+            metadata, branches, energy, array_index = [], [], [], []
             for index in range(12):
                 sid = f"MESO_{index % 3 + 1:03d}_S{index:02d}"
                 page = sid[:8]
@@ -167,6 +192,8 @@ class CurveFamilyRunTests(unittest.TestCase):
                                  "closed": False, "length_px": 50, "start_x": 0, "start_y": 0,
                                  "end_x": 1, "end_y": 1, "prunable": False, "pruned": False})
                 energy.append({"sample_id": sid, "branch_id": 0, "total_absolute_curvature": .2 + index * .03})
+                array_index.append({"sample_id": sid, "branch_ids": "[0]",
+                                    "array_path": f"exp06_curvature/arrays/{sid}.npz"})
                 points = curved_line(.1 + .03 * index)
                 source = points.copy()
                 source[:, 1] *= -1
@@ -178,9 +205,14 @@ class CurveFamilyRunTests(unittest.TestCase):
                                     branch0_source_points=source)
                 np.savez_compressed(root / f"exp05_topology/arrays/{sid}.npz",
                                     junction_mask=np.zeros((100, 100), bool))
+            (root / f"exp05_topology/arrays/{metadata[0]['sample_id']}.npz").unlink()
+            metadata.append({"sample_id": "MESO_003_NO_BRANCH", "page_id": "MESO_003",
+                             "label": "isolated", "character_type": "han", "split": "train",
+                             "bounding_box": json.dumps([10, 20, 100, 120])})
             table(root / "inputs/train_ids.csv", metadata)
             table(root / "exp05_topology/tables/branches.csv", branches)
             table(root / "exp08_bending/tables/branch_energy.csv", energy)
+            table(root / "exp06_curvature/tables/array_index.csv", array_index)
             for name in ("exp05_topology", "exp06_curvature", "exp08_bending"):
                 write_json(root / name / "done.json", {"status": "passed"})
             run(root)
@@ -199,9 +231,20 @@ class CurveFamilyRunTests(unittest.TestCase):
             with np.load(root / "exp10_curves/arrays/aligned.npz") as aligned:
                 self.assertEqual(aligned["fixed_points"].shape, (12, 64, 2))
                 self.assertEqual(aligned["procrustes_points"].shape, (12, 64, 2))
-                self.assertEqual(len(aligned["source_page_offsets"]), 12)
+                self.assertEqual(len(aligned["source_page_offsets"]), 13)
+                self.assertEqual(int(aligned["source_page_offsets"][-1]),
+                                 len(aligned["source_page_points"]))
             with np.load(root / "exp10_curves/arrays/dtw_paths.npz") as paths:
                 self.assertEqual(len(paths.files), 66)
+            membership = read_table(root / "exp10_curves/tables/control_covariance_membership.csv")
+            self.assertEqual(len(membership), 12)
+            self.assertTrue(all(row["included"] == str(int(row["segment_count"]) == 1)
+                                for row in membership))
+            exceptions = read_table(root / "exp10_curves/tables/exceptions.csv")
+            self.assertIn("no_exp05_branch", {row["kind"] for row in exceptions})
+            self.assertIn("missing_topology_array", {row["kind"] for row in exceptions})
+            self.assertIn("multisegment_control_covariance_excluded",
+                          {row["kind"] for row in exceptions})
             for name in ("families", "bands", "counterexamples"):
                 self.assertTrue((root / f"exp10_curves/figures/{name}.png").is_file())
                 self.assertTrue((root / f"exp10_curves/figures/{name}.json").is_file())

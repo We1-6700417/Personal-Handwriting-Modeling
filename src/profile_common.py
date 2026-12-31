@@ -29,6 +29,59 @@ EXPERIMENTS = {
     "exp08_bending", "exp09_width", "exp10_curves", "exp11_layout",
     "exp12_fusion", "exp14_profile",
 }
+EXPERIMENT_ORDER = tuple(sorted(EXPERIMENTS))
+
+# Only modules that can change an experiment's numerical result are relevant
+# when assessing code drift.  Other recorded profile modules are still checked,
+# but their changes are reported separately and do not invalidate this stage.
+CODE_DEPENDENCIES = {
+    name: {"profile_common.py", *modules}
+    for name, modules in {
+        "exp01_qc": {"profile_qc.py"},
+        "exp02_geometry": {"profile_geometry.py"},
+        "exp03_fourier": {"profile_fourier.py", "profile_contour.py"},
+        "exp04_spectrum": {"profile_fourier.py", "profile_contour.py"},
+        "exp05_topology": {"profile_spatial.py", "profile_topology.py"},
+        "exp06_curvature": {"profile_local.py", "profile_curves.py"},
+        "exp07_orientation": {"profile_local.py", "profile_curves.py"},
+        "exp08_bending": {"profile_local.py", "profile_curves.py"},
+        "exp09_width": {"profile_local.py", "profile_curves.py"},
+        "exp10_curves": {"profile_curve_families.py"},
+        "exp11_layout": {"profile_spatial.py", "profile_topology.py"},
+        "exp12_fusion": {"profile_repeatability.py"},
+        "exp14_profile": {"profile_profile.py", "profile_repeatability.py"},
+    }.items()
+}
+DIRECT_DEPENDENTS = {
+    "exp01_qc": {"exp02_geometry", "exp03_fourier", "exp11_layout", "exp12_fusion"},
+    "exp02_geometry": {"exp12_fusion"},
+    "exp03_fourier": {"exp04_spectrum", "exp05_topology"},
+    "exp04_spectrum": {"exp12_fusion"},
+    "exp05_topology": {"exp06_curvature", "exp11_layout", "exp12_fusion"},
+    "exp06_curvature": {"exp07_orientation", "exp08_bending", "exp09_width",
+                        "exp10_curves", "exp12_fusion"},
+    "exp07_orientation": {"exp12_fusion"},
+    "exp08_bending": {"exp10_curves", "exp12_fusion"},
+    "exp09_width": {"exp12_fusion"},
+    "exp10_curves": {"exp12_fusion"},
+    "exp11_layout": {"exp12_fusion"},
+    "exp12_fusion": {"exp14_profile"},
+    "exp14_profile": set(),
+}
+NON_NUMERICAL_FUNCTION_ALLOWLIST = {
+    "profile_common.py": {
+        "resume", "finish_experiment", "_update_resume_command",
+        "_verify_artifact", "_downstream", "_verify_code",
+    },
+}
+# A function may be numerical for one experiment and only a later-stage
+# entry point for another.  Keep those cases experiment-specific.
+EXPERIMENT_NON_NUMERICAL_FUNCTIONS = {
+    ("exp05_topology", "profile_spatial.py"): {"run11"},
+    ("exp06_curvature", "profile_local.py"): {
+        "plot_frenet", "run06", "run07", "run08", "run09",
+    },
+}
 
 
 def read(path):
@@ -212,6 +265,9 @@ def prepare_experiment(run, name):
 
 def finish_experiment(run, destination, checks, input_files=()):
     run, destination = Path(run), Path(destination)
+    previous = read(destination / "done.json") if (destination / "done.json").is_file() else None
+    if previous and previous.get("config_sha256") != digest(run / "config.json"):
+        raise ValueError("configuration changed before completion-marker refresh")
     write_json(destination / "checks.json", checks)
     if checks.get("status") != "passed":
         raise ValueError("experiment checks did not pass")
@@ -225,12 +281,15 @@ def finish_experiment(run, destination, checks, input_files=()):
         if path.is_file() and path.name != "done.json":
             outputs.append(file_record(path, run, "experiment_output"))
     inputs = [file_record(path, run, "experiment_input") for path in input_files]
-    code = []
-    for path in sorted((Path(__file__).parent).glob("profile_*.py")):
-        code.append({"path": path.name, "sha256": digest(path)})
-    previous_inputs = []
-    if (destination / "done.json").is_file():
-        previous_inputs = read(destination / "done.json").get("inputs", [])
+    if previous and previous.get("code"):
+        # A native-review annotation must not relabel old numerical output as
+        # having been produced by the current source.  A genuine rerun writes a
+        # new experiment directory and therefore records fresh code hashes.
+        code = previous["code"]
+    else:
+        code = [{"path": path.name, "sha256": digest(path)}
+                for path in sorted((Path(__file__).parent).glob("profile_*.py"))]
+    previous_inputs = previous.get("inputs", []) if previous else []
     write_json(destination / "done.json", {
         "status": "passed", "finished_utc": datetime.now().astimezone().isoformat(),
         "config_sha256": digest(run / "config.json"), "inputs": inputs or previous_inputs,
@@ -240,6 +299,7 @@ def finish_experiment(run, destination, checks, input_files=()):
     if destination.name not in progress["completed"]:
         progress["completed"].append(destination.name)
     progress["last_passed"] = destination.name
+    _update_resume_command(progress, run)
     write_json(run / "progress.json", progress)
     print(f"finished {destination.name}: {len(outputs)} files")
 
@@ -315,21 +375,183 @@ def save_figure(figure, path, provenance):
     write_json(path.with_suffix(".json"), provenance)
 
 
+def _update_resume_command(progress, run):
+    """Point to the first experiment without done.json, independent of list order."""
+    pending = [name for name in EXPERIMENT_ORDER
+               if not (Path(run) / name / "done.json").is_file()]
+    if pending:
+        command = f"python -m src.profile_experiments {pending[0].split('_')[0]} {Path(run)}"
+    else:
+        command = f"python -m src.profile_index finalize {Path(run)}"
+    progress["resume_command"] = command
+    progress["next_experiment"] = pending[0] if pending else None
+    return pending
+
+
+def _verify_artifact(record, run, kind, experiment):
+    relative = Path(record["path"])
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError(f"unsafe {kind[:-1]} path {experiment}: {record['path']}")
+    path = Path(run) / relative
+    if not path.is_file():
+        raise ValueError(f"missing {kind[:-1]} {experiment}: {record['path']}")
+    if path.stat().st_size != record["bytes"]:
+        raise ValueError(f"{kind[:-1]} size changed {experiment}: {record['path']}")
+    if digest(path) != record["sha256"]:
+        raise ValueError(f"{kind[:-1]} changed {experiment}: {record['path']}")
+
+
+def _downstream(experiment):
+    found = set()
+    pending = list(DIRECT_DEPENDENTS[experiment])
+    while pending:
+        current = pending.pop()
+        if current not in found:
+            found.add(current)
+            pending.extend(DIRECT_DEPENDENTS[current] - found)
+    return [name for name in EXPERIMENT_ORDER if name in found]
+
+
+def _verify_code(data, experiment, reviews=()):
+    """Return relevant drift and unrelated changes after checking every record."""
+    source = Path(__file__).parent
+    recorded = {}
+    for record in data.get("code", []):
+        name = record["path"]
+        if Path(name).name != name or name in recorded:
+            raise ValueError(f"invalid or duplicate code record {experiment}: {name}")
+        recorded[name] = record
+    changed = {}
+    for name, record in recorded.items():
+        path = source / name
+        actual = digest(path) if path.is_file() else None
+        if actual != record["sha256"]:
+            changed[name] = {"experiment": experiment, "module": name,
+                             "recorded_sha256": record["sha256"],
+                             "current_sha256": actual}
+    relevant, reviewed = [], []
+    dependencies = CODE_DEPENDENCIES[experiment]
+    for name in sorted(dependencies):
+        if name not in recorded:
+            relevant.append({"experiment": experiment, "module": name,
+                             "recorded_sha256": None,
+                             "current_sha256": digest(source / name)
+                             if (source / name).is_file() else None,
+                             "reason": "code provenance is missing"})
+        elif name in changed:
+            row = changed[name]
+            review = None
+            if row.get("reason") != "code provenance is missing":
+                allowlist = (NON_NUMERICAL_FUNCTION_ALLOWLIST.get(name, set()) |
+                             EXPERIMENT_NON_NUMERICAL_FUNCTIONS.get((experiment, name), set()))
+                for candidate in reviews:
+                    if any(candidate[key] != expected for key, expected in (
+                            ("experiment", experiment), ("module", name),
+                            ("recorded_sha256", row["recorded_sha256"]),
+                            ("current_sha256", row["current_sha256"]))):
+                        continue
+                    valid_hashes = all(
+                        isinstance(candidate[key], str) and len(candidate[key]) == 64
+                        and all(character in "0123456789abcdef"
+                                for character in candidate[key])
+                        for key in ("recorded_sha256", "current_sha256"))
+                    if (candidate["status"] == "reviewed_no_numerical_change"
+                            and valid_hashes
+                            and set(candidate["changed_functions"]) <= allowlist):
+                        review = candidate
+                        break
+            if review is None:
+                relevant.append(row)
+            else:
+                accepted = dict(row)
+                accepted.update(
+                    review_status=review["status"],
+                    changed_functions=review["changed_functions"],
+                    review_evidence=review["evidence"],
+                    action="reviewed as non-numerical; exact source hashes bound to review")
+                reviewed.append(accepted)
+    unrelated = [changed[name] for name in sorted(changed) if name not in dependencies]
+    if relevant:
+        affected = [experiment] + _downstream(experiment)
+        for row in relevant:
+            row["affected_experiments"] = affected
+            row["action"] = ("recalculate this stage and affected downstream in a new run "
+                             "directory; reuse only unaffected verified results")
+    return relevant, unrelated, reviewed
+
+
 def resume(run):
     run = Path(run)
     progress = read(run / "progress.json")
     verified = []
+    drift, unrelated, reviewed = [], [], []
+    review_path = run / "code_drift_review.json"
+    reviews, review_sha256 = [], None
+    if review_path.is_file():
+        payload = read(review_path)
+        reviews = payload.get("reviews") if isinstance(payload, dict) else None
+        if not isinstance(reviews, list):
+            raise ValueError("code_drift_review.json must contain a reviews list")
+        for review in reviews:
+            if not isinstance(review, dict):
+                raise ValueError("code drift review entries must be objects")
+            required = {"experiment", "module", "recorded_sha256", "current_sha256",
+                        "status", "changed_functions", "evidence"}
+            if not required <= set(review):
+                raise ValueError(
+                    f"incomplete code drift review: {sorted(required - set(review))}")
+            functions = review["changed_functions"]
+            if (not isinstance(functions, list) or not functions or
+                    any(not isinstance(value, str) or not value for value in functions)):
+                raise ValueError(
+                    "code drift review changed_functions must be nonempty text")
+            if not isinstance(review["evidence"], str) or not review["evidence"].strip():
+                raise ValueError("code drift review evidence must be nonempty text")
+        review_sha256 = digest(review_path)
+    # done.json, rather than directory order or progress ordering, determines
+    # completion.  Preserve existing progress entries while repairing omissions.
     for name in progress["completed"]:
+        if name not in EXPERIMENTS:
+            raise ValueError(f"unknown completed experiment {name}")
         marker = run / name / "done.json"
         if not marker.is_file():
             raise ValueError(f"missing completion marker {name}")
+    completed = [name for name in EXPERIMENT_ORDER if (run / name / "done.json").is_file()]
+    for name in completed:
+        marker = run / name / "done.json"
         data = read(marker)
+        if data.get("status") != "passed":
+            raise ValueError(f"completion marker is not passed {name}")
         if data["config_sha256"] != digest(run / "config.json"):
             raise ValueError(f"configuration changed {name}")
-        for record in data["outputs"]:
-            path = run / record["path"]
-            if not path.is_file() or digest(path) != record["sha256"]:
-                raise ValueError(f"output changed {record['path']}")
-        verified.append(name)
-    print(json.dumps({"run": str(run), "last_passed": progress["last_passed"],
-                      "verified": verified, "failed": progress["failed"]}, ensure_ascii=False))
+        for kind in ("inputs", "outputs"):
+            for record in data.get(kind, []):
+                _verify_artifact(record, run, kind, name)
+        relevant, other, accepted = _verify_code(data, name, reviews)
+        if relevant:
+            drift.extend(relevant)
+        else:
+            verified.append(name)
+        unrelated.extend(other)
+        reviewed.extend(accepted)
+        if name not in progress["completed"]:
+            progress["completed"].append(name)
+    progress["code_drift"] = drift
+    progress["unrelated_code_changes"] = unrelated
+    progress["reviewed_code_drift"] = reviewed
+    progress["code_drift_review_sha256"] = review_sha256
+    progress["verification_status"] = "blocked_code_drift" if drift else "passed"
+    _update_resume_command(progress, run)
+    write_json(run / "progress.json", progress)
+    result = {"run": str(run), "last_passed": progress["last_passed"],
+              "status": progress["verification_status"], "verified": verified,
+              "code_drift": drift, "unrelated_code_changes": unrelated,
+              "reviewed_code_drift": reviewed,
+              "next_experiment": progress["next_experiment"],
+              "resume_command": progress["resume_command"],
+              "failed": progress["failed"]}
+    print(json.dumps(result, ensure_ascii=False))
+    if drift:
+        modules = ", ".join(sorted({row["module"] for row in drift}))
+        raise ValueError(f"code drift in {modules}; {drift[0]['action']}")
+    return result

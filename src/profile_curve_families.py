@@ -8,6 +8,7 @@ import warnings
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
 import numpy as np
 from scipy.cluster.hierarchy import linkage, fcluster
 from scipy.spatial.distance import squareform
@@ -272,7 +273,12 @@ def dtw_curvature(first, second, bandwidth=.1):
 
 
 def stratified_selection(rows, limit, seed=59):
-    """Deterministic page/label/length strata with largest-remainder allocation."""
+    """Deterministic page-balanced allocation across page/label/length strata.
+
+    Pages take turns before another branch is taken from the same page. Within
+    each page, strata take turns in a seeded random order, preventing a large
+    number of strata on lexicographically early pages from consuming the quota.
+    """
     rows = [dict(row) for row in rows]
     if len(rows) <= limit:
         for index, row in enumerate(rows):
@@ -286,17 +292,25 @@ def stratified_selection(rows, limit, seed=59):
         groups[key].sort(key=lambda row: (row["sample_id"], int(row["branch_id"])))
         rng.shuffle(groups[key])
     keys = sorted(groups)
-    quotas = np.zeros(len(keys), dtype=int)
-    for iteration in range(limit):
-        candidates = [index for index, key in enumerate(keys)
-                      if quotas[index] < len(groups[key])]
-        if not candidates:
-            break
-        # Round-robin within strata prevents a prolific page or label dominating.
-        quotas[candidates[iteration % len(candidates)]] += 1
+    page_to_strata = defaultdict(list)
+    for key in keys:
+        page_to_strata[groups[key][0]["page_id"]].append(key)
+    pages = sorted(page_to_strata)
+    for page in pages:
+        rng.shuffle(page_to_strata[page])
+    cursors = {page: 0 for page in pages}
     chosen = []
-    for key, quota in zip(keys, quotas):
-        chosen.extend(groups[key][:quota])
+    while len(chosen) < limit and any(groups[key] for key in keys):
+        for page in pages:
+            if len(chosen) >= limit:
+                break
+            strata = page_to_strata[page]
+            for _ in range(len(strata)):
+                key = strata[cursors[page] % len(strata)]
+                cursors[page] += 1
+                if groups[key]:
+                    chosen.append(groups[key].pop(0))
+                    break
     chosen.sort(key=lambda row: (row["page_id"], row["character_label"], row["sample_id"],
                                  int(row["branch_id"])))
     for index, row in enumerate(chosen[:limit]):
@@ -415,6 +429,10 @@ def _load_branches(run):
     for row in branch_rows:
         grouped[row["sample_id"]].append(row)
     records, failures, exceptions = [], [], []
+    for sid in sorted(set(metadata) - set(grouped)):
+        exceptions.append({"sample_id": sid, "kind": "no_exp05_branch",
+                           "description": "training sample has no EXP05 branch row",
+                           "action": "exclude from curve families; retain upstream status"})
     junction_distance = {}
     for sid, branches in sorted(grouped.items()):
         path = run / f"exp06_curvature/arrays/{sid}.npz"
@@ -433,6 +451,10 @@ def _load_branches(run):
                     exceptions.append({"sample_id": sid, "kind": "missing_junction_mask",
                                        "description": "junction proximity unavailable",
                                        "action": "record missing; do not infer"})
+        else:
+            exceptions.append({"sample_id": sid, "kind": "missing_topology_array",
+                               "description": "EXP05 topology array is unavailable",
+                               "action": "record junction proximity as missing; do not infer"})
         with np.load(path) as data:
             for branch in branches:
                 bid = branch["branch_id"]
@@ -471,12 +493,13 @@ def _load_branches(run):
                 distance_map = junction_distance.get(sid)
                 near = None
                 if distance_map is not None:
-                    near = False
+                    endpoint_checks = []
                     for x, y in ((float(branch["start_x"]), float(branch["start_y"])),
                                  (float(branch["end_x"]), float(branch["end_y"]))):
                         xi, yi = int(round(x)), int(round(y))
                         if 0 <= yi < distance_map.shape[0] and 0 <= xi < distance_map.shape[1]:
-                            near = near or bool(distance_map[yi, xi] <= 2.5)
+                            endpoint_checks.append(bool(distance_map[yi, xi] <= 2.5))
+                    near = any(endpoint_checks) if endpoint_checks else None
                 record = {**_identity(branches[0]), "sample_id": sid,
                           "page_id": meta["page_id"], "character_label": meta["label"],
                           "character_type": meta["character_type"], "split": "train",
@@ -597,18 +620,29 @@ def _non_euclidean_dtw(subset, aligned, seed=59):
 
 def _control_statistics(features, labels, control_points, k):
     arrays = {}
+    feature_width = features.shape[1] if features.ndim == 2 and features.shape[1] else 0
+    control_width = int(np.prod(control_points.shape[1:]))
     for cluster in range(k):
         members = np.flatnonzero(labels == cluster)
         values = features[members]
-        mean = values.mean(axis=0)
-        covariance = np.cov(values, rowvar=False, ddof=0) if len(members) > 1 else np.zeros((values.shape[1], values.shape[1]))
+        if len(members):
+            mean = values.mean(axis=0)
+            covariance = (np.cov(values, rowvar=False, ddof=0) if len(members) > 1
+                          else np.zeros((values.shape[1], values.shape[1])))
+            control_mean = control_points[members].mean(axis=0)
+            flattened = control_points[members].reshape(len(members), -1)
+            control_covariance = (
+                np.cov(flattened, rowvar=False, ddof=0) if len(members) > 1
+                else np.zeros((flattened.shape[1], flattened.shape[1])))
+        else:
+            mean = np.full(feature_width, np.nan)
+            covariance = np.full((feature_width, feature_width), np.nan)
+            control_mean = np.full(control_points.shape[1:], np.nan)
+            control_covariance = np.full((control_width, control_width), np.nan)
         arrays[f"cluster{cluster}_mean"] = mean
         arrays[f"cluster{cluster}_covariance"] = covariance
-        arrays[f"cluster{cluster}_control_mean"] = control_points[members].mean(axis=0)
-        flattened = control_points[members].reshape(len(members), -1)
-        arrays[f"cluster{cluster}_control_covariance"] = (
-            np.cov(flattened, rowvar=False, ddof=0) if len(members) > 1
-            else np.zeros((flattened.shape[1], flattened.shape[1])))
+        arrays[f"cluster{cluster}_control_mean"] = control_mean
+        arrays[f"cluster{cluster}_control_covariance"] = control_covariance
     arrays["cluster_ids"] = np.arange(k)
     return arrays
 
@@ -728,9 +762,34 @@ def run(run):
     else:
         labels = full_models[selected_k].labels_
     representatives = _choose_representatives(features, labels, [main_rows[index] for index in open_indices], selected_k)
-    control_points = np.array([fit_curve_bezier(main_aligned[curve_id])[0]["control"]
-                               for curve_id in open_ids])
-    control_arrays = _control_statistics(features, labels, control_points, selected_k)
+    # Split curves have two sets of controls and are not commensurate with the
+    # common four-control representation. Keep them in clusters but explicitly
+    # exclude only their fixed-dimensional covariance contribution.
+    control_fits = {curve_id: fit_curve_bezier(main_aligned[curve_id])[0]
+                    for curve_id in open_ids}
+    control_indices, control_values, control_membership = [], [], []
+    for index, curve_id in enumerate(open_ids):
+        fit = control_fits[curve_id]
+        eligible = fit["segments"] == 1
+        source = main_rows[open_indices[index]]
+        control_membership.append({
+            "curve_id": curve_id, "sample_id": source["sample_id"],
+            "branch_id": source["branch_id"], "segment_count": fit["segments"],
+            "included": eligible,
+            "reason": "single cubic" if eligible else
+            "split curve excluded from four-control covariance"})
+        if eligible:
+            control_indices.append(index)
+            control_values.append(fit["control"])
+        else:
+            exceptions.append({
+                "sample_id": source["sample_id"],
+                "kind": "multisegment_control_covariance_excluded",
+                "description": f"curve {curve_id} uses two cubic segments",
+                "action": "retain for alignment and clustering; exclude only from four-control covariance"})
+    control_points = np.asarray(control_values, dtype=float).reshape(-1, 4, 2)
+    control_arrays = _control_statistics(features[control_indices], labels[control_indices],
+                                         control_points, selected_k)
     # Closed rings are described separately and never forced into open-stroke clusters.
     closed_descriptions = []
     for index in closed_indices:
@@ -755,6 +814,7 @@ def run(run):
     _write_table(destination / "tables/cluster_summary.csv", cluster_summaries)
     _write_table(destination / "tables/stability.csv", stability)
     _write_table(destination / "tables/representatives.csv", representatives)
+    _write_table(destination / "tables/control_covariance_membership.csv", control_membership)
     _write_table(destination / "tables/failed.csv", failures,
                  ["sample_id", "stage", "reason", "affects_downstream"])
     _write_table(destination / "tables/exceptions.csv", exceptions,
@@ -767,7 +827,7 @@ def run(run):
                         procrustes_points=np.array([aligned_by_scheme["procrustes"][curve_id] for curve_id in curve_ids]),
                         closed=np.array([row["closed"] for row in selected]),
                         source_page_offsets=np.array([0, *np.cumsum([len(row["source_page_points"])
-                                                                      for row in selected])[:-1]], dtype=int),
+                                                                     for row in selected])], dtype=int),
                         source_page_points=np.concatenate([row["source_page_points"] for row in selected]),
                         coordinate_note=np.array("aligned math coordinates; source page coordinates use original upper-left"))
     np.savez_compressed(destination / "arrays/dtw_paths.npz",
@@ -777,10 +837,12 @@ def run(run):
     plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
     plt.rcParams["axes.unicode_minus"] = False
     fig, axes = plt.subplots(1, selected_k, figsize=(4 * selected_k, 4), squeeze=False)
+    displayed_by_cluster = {}
     for cluster, axis in enumerate(axes[0]):
         members = np.flatnonzero(labels == cluster)
         rng = np.random.default_rng(config["seed"] + cluster)
         show = rng.choice(members, size=min(10, len(members)), replace=False)
+        displayed_by_cluster[str(cluster)] = [open_ids[index] for index in show]
         for index in show:
             points = features[index].reshape(-1, 2)
             axis.plot(points[:, 0], points[:, 1], alpha=.22, lw=.7, color="#4c78a8")
@@ -794,12 +856,15 @@ def run(run):
                  "No stable discrete family; continuous variation shown")
     fig.tight_layout()
     save_figure(fig, destination / "figures/families.png", {
-        "selected_k": selected_k, "curve_ids": open_ids,
+        "selected_k": selected_k, "cluster_curve_ids": displayed_by_cluster,
+        "source": "exp10_curves/arrays/aligned.npz",
         "members_per_panel": "up to 10, seed 59 + cluster", "stable": bool(stable),
         "note": "mean curves are statistical representations, never writing trajectories"})
     fig, axes = plt.subplots(1, selected_k, figsize=(4 * selected_k, 4), squeeze=False)
+    band_members = {}
     for cluster, axis in enumerate(axes[0]):
         members = features[labels == cluster].reshape(-1, POINT_COUNT, 2)
+        band_members[str(cluster)] = [open_ids[index] for index in np.flatnonzero(labels == cluster)]
         mean = members.mean(axis=0)
         lower, upper, normal = _normal_bands(mean, members)
         axis.fill_between(mean[:, 0], lower[:, 1], upper[:, 1], alpha=.2, color="#4c78a8")
@@ -812,7 +877,7 @@ def run(run):
     fig.suptitle("Aligned mean curves and normal quantile bands")
     fig.tight_layout()
     save_figure(fig, destination / "figures/bands.png", {
-        "selected_k": selected_k, "quantiles": [.16, .84],
+        "selected_k": selected_k, "quantiles": [.16, .84], "cluster_curve_ids": band_members,
         "source": "exp10_curves/arrays/aligned.npz",
         "note": "normal projections, not confidence intervals"})
     # Counterexamples are highest-distance members and high-Bézier-error cases.
@@ -822,6 +887,11 @@ def run(run):
                  and "fit_rmse" in row}
     error_rank = sorted(range(len(open_ids)), key=lambda index: -
                         float(fit_by_id.get(open_ids[index], {}).get("fit_rmse", 0)))[:6]
+    counter_roles = {}
+    for role, indices in (("largest_within_group_distance", distance_rank),
+                          ("high_bezier_error", error_rank)):
+        for index in indices:
+            counter_roles.setdefault(open_ids[index], []).append(role)
     counter_ids = list(dict.fromkeys([open_ids[index] for index in distance_rank + error_rank]))[:12]
     source_by_id = {row["curve_id"]: row for row in selected}
     fig, axes = plt.subplots(2, 6, figsize=(18, 6))
@@ -831,15 +901,21 @@ def run(run):
         axis.plot(points[:, 0], points[:, 1], color=("#d62728" if curve_id in
                  [open_ids[index] for index in error_rank] else "#4c78a8"), lw=1.5)
         axis.invert_yaxis()
+        axis.set_aspect("equal", adjustable="datalim")
         axis.set_title(f"{curve_id}\noriginal page coordinates", fontsize=7)
         axis.set_axis_off()
     for axis in axes.ravel()[len(counter_ids):]:
         axis.set_axis_off()
     fig.suptitle("Extreme and high-fit-error branches; original page orientation")
-    fig.tight_layout()
+    fig.legend(handles=[
+        Line2D([0], [0], color="#d62728", lw=1.5, label="high Bézier error"),
+        Line2D([0], [0], color="#4c78a8", lw=1.5, label="largest within-group distance"),
+    ], loc="upper center", bbox_to_anchor=(.5, .95), ncol=2, frameon=False)
+    fig.tight_layout(rect=(0, 0, 1, .91))
     save_figure(fig, destination / "figures/counterexamples.png", {
         "curve_ids": counter_ids, "coordinate_transform": "original image coordinates; y down",
-        "selection": "largest within-group distances and Bézier errors"})
+        "selection": "largest within-group distances and Bézier errors",
+        "selection_roles": {curve_id: counter_roles[curve_id] for curve_id in counter_ids}})
     report = f"""# EXP10 可重复的局部曲线族
 
 按页、标签、长度、弧弦比、总曲率及交叉邻近分层选取 {len(selected)} 条分支，其中开放 {len(open_indices)} 条、闭环 {len(closed_indices)} 条。闭环单独描述。
@@ -861,6 +937,8 @@ def run(run):
 
 对齐参考取同标签首个确定性 ID，可能影响局部对应。平均曲线和法向 16/84% 带不是书写轨迹或置信区间。
 代表例与反例均保留原页坐标，IDs、变换和拟合误差可追溯。
+
+控制点协方差只纳入单段三次 Bézier 曲线，共 {len(control_indices)} 条；两段曲线 {len(open_indices) - len(control_indices)} 条仍保留在对齐和聚类中，通过 `control_covariance_membership.csv` 与异常表明确排除协方差计算。无 EXP05 分支的样本也登记在异常表中。
 """
     (destination / "report.md").write_text(report, encoding="utf-8")
     checks = {"status": "passed", "selected_branches": len(selected),
@@ -872,5 +950,8 @@ def run(run):
               "bezier_rows": len(bezier_rows), "alignment_rows": len(transform_rows)}
     finish_experiment(run, destination, checks,
                       [run / "exp05_topology/tables/branches.csv",
+                       run / "exp06_curvature/tables/array_index.csv",
                        run / "exp08_bending/tables/branch_energy.csv",
-                       run / "inputs/train_ids.csv"])
+                       run / "inputs/train_ids.csv",
+                       *[run / dependency / "done.json" for dependency in
+                         ("exp05_topology", "exp06_curvature", "exp08_bending")]])

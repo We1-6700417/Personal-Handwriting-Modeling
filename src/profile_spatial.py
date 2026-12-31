@@ -570,8 +570,11 @@ def run11(run):
         labels = sorted((label for label, pages in common.items() if len(pages) >= 5),
                         key=lambda label: (-len(common[label]), label))[:3]
     summaries = _page_equal_mean(successful, labels) if labels else {}
+    plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
+    plt.rcParams["axes.unicode_minus"] = False
     figure, axes = plt.subplots(len(labels) or 1, 3, figsize=(12, 3 * len(labels) or 3), squeeze=False)
     displayed_examples = []
+    example_records = {}
     for row_index, label in enumerate(labels):
         summary = summaries[label]
         image = axes[row_index, 0].imshow(summary["mean"], vmin=0, vmax=1, cmap="viridis")
@@ -585,6 +588,7 @@ def run11(run):
         example = candidates[len(candidates) // 2] if candidates else None
         if example:
             displayed_examples.append({"label": label, "sample_id": example["sample_id"]})
+            example_records[label] = example
             axes[row_index, 2].imshow(example["layout"]["grid_mass"], vmin=0, vmax=1, cmap="viridis")
             axes[row_index, 2].set_title(f"原例 {example['sample_id']}")
         for axis in axes[row_index]:
@@ -596,6 +600,35 @@ def run11(run):
         "sample_ids": [record["sample_id"] for record in successful],
         "displayed_examples": displayed_examples,
         "example_selection": "median sample after lexicographic sample_id sort",
+    })
+    example_masks = {}
+    wanted_examples = {row["sample_id"] for row in displayed_examples}
+    for meta, mask in iter_training(run):
+        if meta["sample_id"] in wanted_examples:
+            example_masks[meta["sample_id"]] = mask
+    figure, axes = plt.subplots(len(labels) or 1, 3, figsize=(12, 3 * len(labels) or 3), squeeze=False)
+    for row_index, label in enumerate(labels):
+        example = example_records[label]
+        sid = example["sample_id"]
+        layout = example["layout"]
+        axes[row_index, 0].imshow(example_masks[sid], cmap="gray_r", interpolation="nearest")
+        axes[row_index, 0].set_title(f"原例 {label} / {sid}")
+        axes[row_index, 1].imshow(layout["grid_mass"], vmin=0, vmax=1, cmap="viridis")
+        axes[row_index, 1].set_title("九宫格墨迹质量")
+        figure.colorbar(axes[row_index, 1].images[0], ax=axes[row_index, 1], fraction=.046)
+        axes[row_index, 2].plot(np.arange(32), layout["projection_x"], label="列投影 p_x")
+        axes[row_index, 2].plot(np.arange(32), layout["projection_y"], label="行投影 p_y")
+        axes[row_index, 2].set(xlabel="归一化箱", ylabel="墨迹质量", title="原例行列表投影")
+        axes[row_index, 2].legend(fontsize=7)
+        for axis in axes[row_index, :2]:
+            axis.set_xticks([])
+            axis.set_yticks([])
+    figure.tight_layout()
+    save_figure(figure, destination / "figures/examples.png", {
+        "input": "exp11_layout/tables/layout.csv and frozen training masks",
+        "displayed_examples": displayed_examples,
+        "selection": "same deterministic lexicographic median examples as density.png",
+        "projection_bins": 32, "mass_normalization": "unit pixel area divided by total ink area",
     })
     figure, axes = plt.subplots(1, 3, figsize=(16, 5))
     page_order = sorted({record["row"]["page_id"] for record in successful})
