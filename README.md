@@ -56,6 +56,8 @@ python -m src.profile_run resume outputs/meso_profile_v1/<run_id>
 
 恢复时不要机械重跑整段命令。先执行 `resume`，再从 `progress.json` 中第一个没有 `done.json` 的实验继续。失败现场移入同一运行的 `tmp/<实验>_attemptNN/`，不得覆盖。EXP14 只生成训练页探索版画像与封版方案，不执行留出验证，也不创建 EXP13 目录。
 
+当前本机运行 `outputs/meso_profile_v1/20261231_011500` 已完成 EXP01–11，交接单为该目录的 `reports/handoff.md`，局部与形态结果见 `reports/C.md`、`reports/D.md`。全套 240 项测试通过。`resume` 会核验配置、输入、输出和代码来源。非数值代码漂移必须在运行根的 `code_drift_review.json` 中按实验、模块和精确旧/新哈希逐项审查，不能通过刷新 `done.json` 消除。中间源码快照缺失时必须保留审查限制。
+
 ## 特征字典
 
 - geometry 按二值前景统计面积 A、紧包围盒宽高比、像素均值重心、二阶中心矩矩阵最大特征方向（模 π）、OpenCV 七个 Hu 矩。轮廓树深度奇数为孔，偶数为外轮廓。Euler 数为区域数减孔数。P 为所有边界像素中心折线的闭合总长，复杂度 P²/(4πA)。
