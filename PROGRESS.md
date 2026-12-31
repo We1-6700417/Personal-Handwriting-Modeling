@@ -202,7 +202,7 @@ EXP14 的原始向量为 5561×191，77382 个原始缺失保持 NaN。环索引
 
 最终 `src.profile_index finalize` 正常结束。`index.json` 登记 34183 个文件，总计 2313172901 字节，状态为 `training_page_exploratory_indexed`。完整字典覆盖 116 张 CSV、1562 个唯一逻辑字段，其中精确匹配 672 个、模式关联 697 个、待复核 193 个。待复核项是辅助列的自动定义缺口，不是新增的字符识别失败，也不等同于 191 维特征中有 193 个无效。逐样本 CSV 未发现留出页记录，索引文件的存在性和大小检查全部通过。完整审阅稿为运行根的 `dictionary_report.md`，可提交的正式定义补充到 `docs/数学特征字典.md`。
 
-指定 handwriting 解释器下原有 256 项测试通过，日志为 `logs/stageE_final02.log`。新增三项审计回归测试后，全套 259 项测试通过，日志为 `logs/tests_stageE_release259.log`。`src.verify_shape` 复算 16 个固定训练例，Fourier 四阶误差最大差 5.56e−17，切法向检查最大偏差 4.45e−16，紧框投影最大差 0。`src.verify_fusion $run --profile` 通过，最新结果记录为 `checks/E/recompute_latest.csv`，初次记录保留在 `checks/E/recompute.csv`。`src.crossed_variance $run` 已运行。最终索引日志为 `logs/finalizeE.log`，命令历史追加到 `logs/commands.jsonl`。
+指定 handwriting 解释器下原有 256 项测试通过，日志为 `logs/stageE_final02.log`。新增三项审计回归测试后，全套 259 项测试通过，日志为 `logs/tests_stageE_release259.log`。`src.verify_shape` 复算 16 个固定训练例，Fourier 四阶误差最大差 5.56e−17，切法向检查最大偏差 4.45e−16，紧框投影最大差 0。`src.verify_fusion $run --profile` 通过，最新结果记录为 `checks/E/recompute_latest.csv`，初次记录保留在 `checks/E/recompute.csv`。`src.crossed_variance $run` 已运行。初次索引日志为 `logs/finalizeE.log`，提交后的发布索引日志保存为 `logs/finalize_release*.log`，每次命令均追加到 `logs/commands.jsonl`。
 
 发布检查首次在保存既有审计表时失败，因为旧检查器把浮点 `max_error` 作为字符串精确比较，日志保留在 `logs/verify_profile_release.log`。当时模型、配对、预测和封版断言均已通过。仅独立审计入口 `src/verify_fusion.py` 改为元数据逐字一致、复算最大误差按 1e-12 比较，原表不覆盖，新结果写入 latest 表。EXP12、EXP14 的封版源码和锁定文件未改。三项新增回归测试覆盖原表保留、latest 更新、元数据不一致和超出数值容差。修正后的 `src.verify_fusion $run --profile` 通过，`src.crossed_variance $run` 再次得到 64 项内部解和 84 项边界或负分量。
 
@@ -218,5 +218,7 @@ $run = 'outputs/meso_profile_v1/20261231_011500'
 ```
 
 只有索引缺失或经核查需要更新时才执行最后一条。日常恢复先运行 `resume`，不要重跑已封版实验。失败现场仍保存在 `tmp/exp12_attempt01` 至 `exp12_attempt05` 对应目录及各实验的 attempt 目录。EXP01、06、10 的部分中间源码快照未保留，限制见 `checks/code_drift` 和 `code_drift_review.json`。原有 `src/experiment.py` 工作树修改未触碰、未提交。运行产物、原图、数组和样本级表不提交 Git。
+
+训练版主要代码、测试和结果说明已以提交 `5966078` 推送到 `origin/main`。本条日志补充提交后，最终提交号以运行 `index.json` 的 `git.head` 为准。工作树仅保留原有 `src/experiment.py` 修改，未纳入任何提交。
 
 停止断点为 `training_complete_locked_not_validated`，没有待自动执行的下一实验。训练版结论仍是探索性的，没有独立验证或人群独有性证明。下一次只有收到用户明确启动留出验证的指令后，才新建 `outputs/meso_validation_v1/<run_id>/`，以 `source.json` 关联训练编号、计划哈希和封版哈希，不得回写本次训练目录。
