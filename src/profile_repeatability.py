@@ -7,6 +7,7 @@ fold. Fixed-effect sums of squares are reported as partial R2, not as ICC.
 from collections import Counter, defaultdict
 from itertools import combinations_with_replacement
 from pathlib import Path
+from statistics import median
 import csv
 import json
 import os
@@ -102,11 +103,22 @@ def _write(path, rows, fields=None):
         writer.writerows(rows)
 
 
+def _phase_factor(feature):
+    return np.pi / 90 if feature == "vertical_slant_deg" else 2.0
+
+
+def _delta(x, y, factor):
+    return np.angle(np.exp(1j * factor * (x-y))) / factor
+
+
 def _feature_kind(feature):
     name = feature.lower()
-    if any(hint in name for hint in CIRCULAR_HINTS):
+    if name.endswith("conditional_direction") or any(h in name for h in CIRCULAR_HINTS):
         return "circular"
-    if any(hint in name for hint in COUNT_HINTS):
+    if name in ("hole_area", "hole_area_fraction") or "length" in name or "distance" in name:
+        return "continuous"
+    if (any(h in name for h in COUNT_HINTS) or name.startswith("topology_")
+            or name.endswith(("isolated", "branches")) or "segment_count" in name):
         return "discrete"
     return "continuous"
 
@@ -173,34 +185,27 @@ def _page_values(rows, feature):
     return groups
 
 
-def _centre_from_pages(pages, circular=False):
+def _centre_from_pages(pages, circular=False, factor=1.0):
     if not pages:
         return None
-    raw_page_centres = [np.median(values) for values in pages.values()]
-    page_medians = np.array([
-        np.angle(np.mean(np.exp(1j * np.asarray(values))))
-        if circular else np.median(values) for values in pages.values()])
+    medians = {p: (_circular_mean(v, factor) if circular else float(median(v)))
+               for p,v in sorted(pages.items())}
+    values = list(medians.values())
     if circular:
-        center = float(np.angle(np.mean(np.exp(1j * page_medians))))
-        scale = float(np.median(np.abs(np.angle(np.exp(1j * (page_medians - center))))))
-        scale_source = "circular_page_MAD"
+        center = _circular_mean(values, factor)
+        scale = _circular_mad(values, center, factor)
+        source = "axial_page_MAD"
     else:
-        center = float(np.median(page_medians))
-        mad = float(np.median(np.abs(page_medians - center)))
-        scale = 1.4826 * mad
-        scale_source = "page_median_MAD"
+        center = float(median(values))
+        scale = 1.4826 * median([abs(v-center) for v in values])
+        source = "page_median_MAD"
         if scale == 0:
-            q25, q75 = np.quantile(page_medians, [.25, .75])
-            scale = float(q75 - q25) / 1.349
-            scale_source = "page_IQR_fallback"
-    if circular:
-        raw_page_centres = raw_page_centres
-    return {"center": center, "scale": float(scale), "scale_source": scale_source,
-            "scale_zero": bool(scale == 0), "pages": len(pages),
-            "samples": int(sum(map(len, pages.values()))),
-            "page_medians": {page: float(np.angle(np.mean(np.exp(1j * np.asarray(values))))
-                                           if circular else np.median(values))
-                             for page, values in sorted(pages.items())}}
+            a,b = np.quantile(values,[.25,.75])
+            scale = float(b-a)/1.349
+            source = "page_IQR_fallback"
+    return dict(center=center, scale=float(scale), scale_source=source,
+                scale_zero=bool(scale==0), pages=len(pages),
+                samples=sum(map(len,pages.values())), page_medians=medians)
 
 
 def fit_centers(rows, features, min_pages=5, min_samples=10):
@@ -217,7 +222,7 @@ def fit_centers(rows, features, min_pages=5, min_samples=10):
                 if (len(pages) >= min_pages and
                         sum(map(len, pages.values())) >= min_samples):
                     centre = _centre_from_pages(
-                        pages, _feature_kind(feature) == "circular")
+                        pages, _feature_kind(feature) == "circular", _phase_factor(feature))
                     if centre is not None:
                         target[label] = centre
     return {"labels": labels, "types": types, "min_pages": min_pages,
@@ -241,9 +246,9 @@ def predict_by_centres(rows, features, centers, held_page):
             type_scale = type_centre["scale"] if type_centre else None
             circular = _feature_kind(feature) == "circular"
             if circular:
-                error = (float(np.angle(np.exp(1j * (actual - label_centre["center"]))))
+                error = (float(_delta(actual, label_centre["center"], _phase_factor(feature)))
                          if label_centre else None)
-                type_error = (float(np.angle(np.exp(1j * (actual - type_centre["center"]))))
+                type_error = (float(_delta(actual, type_centre["center"], _phase_factor(feature)))
                               if type_centre else None)
             else:
                 error = actual - label_centre["center"] if label_centre else None
@@ -259,8 +264,8 @@ def predict_by_centres(rows, features, centers, held_page):
                 "label_scale": label_scale, "type_scale": type_scale,
                 "scaled_abs_error": (abs(error) / label_scale
                                      if error is not None and label_scale > 0 else None),
-                "type_scaled_abs_error": (abs(type_error) / type_scale
-                                          if type_error is not None and type_scale > 0 else None),
+                "type_scaled_abs_error": (abs(type_error) / label_scale
+                                          if type_error is not None and label_scale and label_scale > 0 else None),
                 "covered": int(label_centre is not None),
                 "type_covered": int(type_centre is not None),
                 "beyond_two_scale": (int(abs(error) > 2 * label_scale)
@@ -309,6 +314,8 @@ def leave_label_out(rows, features):
             values = np.array([row[feature] for row in items], dtype=float)
             labels = np.array([row["label"] for row in items])
             if kind == "circular":
+                factor = _phase_factor(feature)
+                values *= factor
                 sin_sum, cos_sum = np.sin(values).sum(), np.cos(values).sum()
             else:
                 total, count = values.sum(), len(values)
@@ -320,7 +327,8 @@ def leave_label_out(rows, features):
                 if kind == "circular":
                     mean_angle = np.arctan2(sin_sum - np.sin(values[selected]).sum(),
                                            cos_sum - np.cos(values[selected]).sum())
-                    error = np.angle(np.exp(1j * (values[selected] - mean_angle)))
+                    error = np.angle(np.exp(1j * (values[selected] - mean_angle))) / factor
+                    mean_angle /= factor
                 else:
                     mean = (total - values[selected].sum()) / remaining
                     error = values[selected] - mean
@@ -342,28 +350,20 @@ def leave_label_out(rows, features):
     return predictions
 
 
-def circular_summary(values):
-    values = np.asarray([value for value in values if value is not None], dtype=float)
+def circular_summary(values, factor=1.0):
+    values = np.asarray([v for v in values if v is not None])
     if not len(values):
-        return {"n": 0, "circular_mean": None, "resultant_length": None}
-    mean = np.angle(np.mean(np.exp(1j * values)))
-    resultant = abs(np.mean(np.exp(1j * values)))
-    return {"n": len(values), "circular_mean": float(mean),
-            "resultant_length": float(resultant)}
+        return dict(n=0,circular_mean=None,resultant_length=None)
+    z = np.mean(np.exp(1j*factor*values))
+    return dict(n=len(values),circular_mean=float(np.angle(z)/factor),resultant_length=float(abs(z)))
 
 
-def _circular_mean(values):
-    values = np.asarray(values, dtype=float)
-    if not len(values):
-        return None
-    return float(np.angle(np.mean(np.exp(1j * values))))
+def _circular_mean(values, factor=1.0):
+    return circular_summary(values, factor)["circular_mean"]
 
 
-def _circular_mad(values, center):
-    values = np.asarray(values, dtype=float)
-    if not len(values):
-        return None
-    return float(np.median(np.abs(np.angle(np.exp(1j * (values - center))))))
+def _circular_mad(values, center, factor=1.0):
+    return float(np.median(np.abs(_delta(np.asarray(values), center, factor))))
 
 
 def discrete_summary(values):
@@ -380,8 +380,10 @@ def _quantiles(values):
     if not len(values):
         return {"median": None, "q25": None, "q75": None, "mad": None,
                 "mean": None, "variance": None}
-    median = float(np.median(values))
-    q25, q75 = np.quantile(values, [.25, .75])
+    if len(values)==1:
+        v = float(values[0])
+        return dict(median=v,q25=v,q75=v,mad=0.,mean=v,variance=None)
+    q25, median, q75 = np.quantile(values, [.25, .5, .75])
     return {"median": median, "q25": float(q25), "q75": float(q75),
             "mad": float(np.median(np.abs(values - median))),
             "mean": float(values.mean()),
@@ -390,20 +392,21 @@ def _quantiles(values):
 
 def summarize_labels(rows, features, min_pages=5, min_samples=10):
     centers = fit_centers(rows, features, min_pages, min_samples)
+    totals = Counter((r["label"],r["page_id"]) for r in rows)
     output, summary = [], []
     for feature in features:
         kind = _feature_kind(feature)
         groups = _page_values(rows, feature)
+        factor = _phase_factor(feature)
         all_centres = []
         for label in sorted(groups):
             page_rows = []
             for page, values in sorted(groups[label].items()):
                 stats = (_quantiles(values) if kind == "continuous" else
-                         circular_summary(values) if kind == "circular" else discrete_summary(values))
+                         circular_summary(values, factor) if kind == "circular" else discrete_summary(values))
                 row = {"feature": feature, "label": label, "page_id": page,
                        "kind": kind, "n": len(values),
-                       "missing_n": sum(row.get(feature) is None for row in rows
-                                        if row["label"] == label and row["page_id"] == page)}
+                       "missing_n": totals[label,page]-len(values)}
                 row.update(stats)
                 output.append(row)
                 page_rows.append(row)
@@ -412,16 +415,15 @@ def summarize_labels(rows, features, min_pages=5, min_samples=10):
                 continue
             all_centres.append(centre["center"])
             page_medians = list(centre["page_medians"].values())
-            sample_values = [row[feature] for row in rows
-                             if row["label"] == label and row.get(feature) is not None]
+            sample_values = [x for group in groups[label].values() for x in group]
             page_means = [np.mean(values) for values in groups[label].values()]
             if kind == "circular":
-                page_equal_mean = _circular_mean(page_medians)
-                page_equal_resultant = abs(np.mean(np.exp(1j * np.asarray(page_medians))))
+                page_equal_mean = _circular_mean(page_medians, factor)
+                page_equal_resultant = abs(np.mean(np.exp(1j * factor * np.asarray(page_medians))))
                 page_equal_variance = None
-                sample_weighted_mean = _circular_mean(sample_values)
-                page_weighted_sample_mean = _circular_mean(page_means)
-                centre_mad = _circular_mad(page_medians, centre["center"])
+                sample_weighted_mean = _circular_mean(sample_values, factor)
+                page_weighted_sample_mean = page_equal_mean
+                centre_mad = _circular_mad(page_medians, centre["center"], factor)
             elif kind == "continuous":
                 page_equal_mean = float(np.mean(page_medians))
                 page_equal_resultant = None
@@ -436,7 +438,7 @@ def summarize_labels(rows, features, min_pages=5, min_samples=10):
             output.append({
                 "feature": feature, "label": label, "page_id": "__label_summary__",
                 "kind": kind, "n": len(sample_values), "missing_n": 0,
-                **(circular_summary(sample_values) if kind == "circular" else
+                **(circular_summary(sample_values, factor) if kind == "circular" else
                    _quantiles(sample_values) if kind == "continuous" else discrete_summary(sample_values)),
                 "pages": centre["pages"], "center": centre["center"],
                 "scale": centre["scale"], "scale_source": centre["scale_source"],
@@ -458,9 +460,9 @@ def summarize_labels(rows, features, min_pages=5, min_samples=10):
             "pages": len(pages), "labels": len(labels),
             "missing_n": sum(row.get(feature) is None for row in rows),
             "eligible_label_centers": len(all_centres),
-            "centre_of_label_centres": (_circular_mean(all_centres) if kind == "circular" else
+            "centre_of_label_centres": (_circular_mean(all_centres, factor) if kind == "circular" else
                                         float(np.median(all_centres))) if all_centres else None,
-            "mad_of_label_centres": (_circular_mad(all_centres, _circular_mean(all_centres))
+            "mad_of_label_centres": (_circular_mad(all_centres, _circular_mean(all_centres, factor), factor)
                                      if kind == "circular" else
                                      float(np.median(np.abs(
                                          np.asarray(all_centres) - np.median(all_centres)))))
@@ -486,33 +488,31 @@ def covariance_tables(rows, features):
     for character_type in sorted({row.get("character_type", "unknown") for row in rows}):
         subset = [row for row in rows if row.get("character_type", "unknown") == character_type]
         usable = [feature for feature in continuous if any(row.get(feature) is not None for row in subset)]
-        for feature_x, feature_y in combinations_with_replacement(usable, 2):
-            pairs = [(row[feature_x], row[feature_y]) for row in subset
-                     if row.get(feature_x) is not None and row.get(feature_y) is not None]
-            if len(pairs) < 2:
-                continue
-            values = np.asarray(pairs, dtype=float)
-            for target, weighting in ((sample_rows, "sample"), (page_rows, "page_equal")):
-                if weighting == "sample":
-                    covariance = np.cov(values.T, ddof=1)[0, 1]
-                    count = len(values)
-                else:
-                    pages = sorted({row["page_id"] for row in subset})
-                    page_pairs = []
-                    for page in pages:
-                        page_values = [(row[feature_x], row[feature_y]) for row in subset
-                                       if row["page_id"] == page and
-                                       row.get(feature_x) is not None and row.get(feature_y) is not None]
-                        if page_values:
-                            page_pairs.append(np.mean(page_values, axis=0))
-                    if len(page_pairs) < 2:
-                        continue
-                    page_values = np.asarray(page_pairs)
-                    covariance = np.cov(page_values.T, ddof=1)[0, 1]
-                    count = len(page_values)
-                target.append({"character_type": character_type, "feature_x": feature_x,
-                               "feature_y": feature_y, "weighting": weighting,
-                               "n": count, "covariance": float(covariance)})
+        x = np.asarray([[r.get(k) for k in usable] for r in subset],float)
+        if not usable:
+            continue
+        x -= np.nanmean(x,axis=0)
+        page_ids = np.asarray([r["page_id"] for r in subset])
+        def products(a):
+            m = np.isfinite(a).astype(float)
+            z = np.nan_to_num(a)
+            return m.T@m, z.T@m, z.T@z
+        n, sums, cross = products(x)
+        pn, ps, pc = [np.zeros_like(n) for _ in range(3)]
+        for page in sorted(set(page_ids)):
+            count, total, _ = products(x[page_ids==page])
+            mean = total/np.maximum(1,count)
+            pn += count>0
+            ps += mean
+            pc += mean*mean.T
+        for target, weighting, count, total, xy in (
+                (sample_rows,"sample",n,sums,cross),(page_rows,"page_equal",pn,ps,pc)):
+            cov = (xy-total*total.T/np.maximum(1,count))/np.maximum(1,count-1)
+            for i,j in combinations_with_replacement(range(len(usable)),2):
+                if count[i,j]>=2:
+                    target.append(dict(character_type=character_type,feature_x=usable[i],
+                                       feature_y=usable[j],weighting=weighting,
+                                       n=int(count[i,j]),covariance=float(cov[i,j])))
     # The loops above construct both weightings for every pair; keep all rows.
     return sample_rows + page_rows
 
@@ -524,43 +524,45 @@ def distance_summary(rows, features, centers, seed=59, max_pairs=2000):
     for feature in features:
         groups = _page_values(rows, feature)
         kind = _feature_kind(feature)
+        factor = _phase_factor(feature)
+        centers_f = centers["labels"][feature]
+        by_page = defaultdict(list)
+        for label,item in centers_f.items():
+            for page, value in item["page_medians"].items():
+                by_page[page].append((label,value))
+        def difference(a,b):
+            return abs(_delta(a,b,factor)) if kind=="circular" else abs(a-b)
         for comparison in ("same_label_cross_page", "different_label_same_page"):
             pairs = []
             if comparison == "same_label_cross_page":
-                for label, pages in groups.items():
-                    if label not in centers["labels"][feature]:
-                        continue
-                    for first, second in combinations_with_replacement(sorted(pages), 2):
-                        if first == second:
-                            continue
-                        if kind == "circular":
-                            difference = abs(np.angle(np.exp(1j * (
-                                np.median(pages[first]) - np.median(pages[second])))))
-                        else:
-                            difference = abs(np.median(pages[first]) - np.median(pages[second]))
-                        pairs.append((difference, label, first, second))
+                for label,item in sorted(centers_f.items()):
+                    pm = item["page_medians"]
+                    for a,b in combinations_with_replacement(sorted(pm),2):
+                        if a!=b:
+                            pairs.append((difference(pm[a],pm[b]),label,a,b))
             else:
-                for page in sorted({row["page_id"] for row in rows}):
-                    labels = sorted(label for label, pages in groups.items() if page in pages)
-                    if len(labels) < 2:
+                for page, items in sorted(by_page.items()):
+                    if len(items)<2:
                         continue
-                    # Uniform label pairs within each page bound the comparison by design.
-                    possible = len(labels) * (len(labels) - 1) // 2
-                    count = min(possible, max(1, max_pairs // len({r["page_id"] for r in rows})))
-                    for _ in range(count):
-                        first, second = rng.choice(labels, 2, replace=False)
-                        first_values, second_values = groups[first][page], groups[second][page]
-                        if kind == "circular":
-                            difference = abs(np.angle(np.exp(1j * (
-                                np.median(first_values) - np.median(second_values)))))
-                        else:
-                            difference = abs(np.median(first_values) - np.median(second_values))
-                        pairs.append((difference, "__different__", page, page))
+                    for i,j in rng.integers(len(items), size=(max_pairs//len(by_page),2)):
+                        if i==j:
+                            continue
+                        a,x = items[i]
+                        b,y = items[j]
+                        pairs.append((difference(x,y),a+" / "+b,page,page))
             if not pairs:
                 continue
             values = np.array([pair[0] for pair in pairs])
             # Deterministic subsampling only for the cross-label family; all
-            # within-label page pairs are retained.
+            if comparison == "same_label_cross_page":
+                # Equal label weight, uniform pairs of distinct pages within label.
+                grouped = defaultdict(list)
+                for pair in pairs:
+                    grouped[pair[1]].append(pair)
+                quota = max(1, max_pairs//len(grouped))
+                pairs = [g[i] for g in grouped.values() for i in rng.choice(
+                    len(g), quota, replace=len(g)<quota)]
+                values = np.asarray([pair[0] for pair in pairs])
             if len(values) > max_pairs:
                 selected = np.sort(rng.choice(len(values), max_pairs, replace=False))
                 values = values[selected]
@@ -576,7 +578,7 @@ def distance_summary(rows, features, centers, seed=59, max_pairs=2000):
                 "median_typical_label_scale": typical_scale,
                 "median_abs_over_scale": (float(np.median(values) / typical_scale)
                                           if typical_scale else None),
-                "pair_manifest": "all page pairs" if comparison == "same_label_cross_page"
+                "pair_manifest": "seeded equal-label page pairs" if comparison == "same_label_cross_page"
                 else "seeded page-balanced label pairs; seed 59",
                 "counterexample_ids": json.dumps([
                     {"label": label, "page_a": first, "page_b": second,
@@ -599,6 +601,7 @@ def perturbation_summary(run, features):
     method_key = "method" if "method" in rows[0] else "operation" if "operation" in rows[0] else None
     if method_key is None or "sample_id" not in rows[0]:
         raise ValueError("unrecognised sensitivity schema")
+    rows = [r for r in rows if str(r.get("valid","true")).lower() in ("true","1")]
     grouped = defaultdict(list)
     for row in rows:
         grouped[(row["sample_id"], row[method_key])].append(row)
@@ -621,7 +624,7 @@ def perturbation_summary(run, features):
                 after = _number(item.get(source_feature))
                 if before is None or after is None:
                     continue
-                change = (abs(np.angle(np.exp(1j * (after - before))))
+                change = (abs(_delta(after,before,_phase_factor(feature)))
                           if _feature_kind(feature) == "circular" else abs(after - before))
                 output.append({"sample_id": sid, "method": method, "feature": feature,
                                "source_feature": source_feature, "abs_change": change})
@@ -790,7 +793,10 @@ def _bootstrap_features(features):
     # features receive debug intervals only and are labelled accordingly.
     # Bound the debug family independently of outcomes so a wide feature table
     # cannot become an unreported large parameter search.
-    return (preferred, preferred + remaining[:max(0, 40 - len(preferred))])
+    # Medians for counts describe dispersion only. Keep these outside formal tests.
+    diagnostic = [f for f in features if f in SENSITIVITY_COUNTERPART and
+                  _feature_kind(f)=="discrete" and f not in preferred]
+    return preferred, preferred + remaining[:max(0, 40 - len(preferred))] + diagnostic
 
 
 def _bootstrap_intervals_serial(rows, features, seed=59, debug_runs=200,
@@ -813,39 +819,40 @@ def _bootstrap_intervals_serial(rows, features, seed=59, debug_runs=200,
         rng = np.random.default_rng(np.random.SeedSequence([seed, feature_index, 1207]))
         records = []
         multiplicities = []
+        groups = _page_values(rows,feature)
+        groups = [g for g in groups.values() if len(g)>=5]
+        factor = _phase_factor(feature)
+        angular = kind=="circular"
+        counts = np.array([[len(g.get(p,())) for p in pages] for g in groups],int).reshape(-1,len(pages))
+        cells = np.array([[(_circular_mean(g[p],factor) if angular else median(g[p]))
+                          if p in g else np.nan for p in pages] for g in groups]).reshape(-1,len(pages))
+        raw = np.array([np.nan if r.get(feature) is None else r[feature] for r in rows])
         for _ in range(requested):
-            draw = rng.choice(pages, len(pages), replace=True)
-            multiplicity = {page: int((draw == page).sum()) for page in pages}
-            indices = np.concatenate([np.repeat(page_indices[page], multiplicity[page])
-                                      for page in pages if multiplicity[page]])
-            sample = [rows[index] for index in indices]
-            centres = fit_centers(sample, [feature], min_pages=5, min_samples=10)["labels"][feature]
-            multiplicities.append([multiplicity[page] for page in pages])
-            if len(centres) < 2:
-                records.append((np.nan, np.nan, np.nan, np.nan))
+            draw = rng.choice(len(pages),len(pages),replace=True)
+            weights = np.bincount(draw,minlength=len(pages))
+            multiplicities.append(weights)
+            eligible = ((counts @ weights >= 10) &
+                        ((counts[:,weights>0]>0).sum(axis=1)>=5))
+            if eligible.sum()<2:
+                records.append((np.nan,)*4)
                 continue
-            centre_values = np.array([centre["center"] for centre in centres.values()])
-            if kind == "circular":
-                overall = float(np.angle(np.mean(np.exp(1j * centre_values))))
-                dispersion = float(np.median(np.abs(np.angle(
-                    np.exp(1j * (centre_values - overall))))))
+            x = cells[eligible][:,draw]
+            indices = np.concatenate([np.repeat(page_indices[p],w)
+                                      for p,w in zip(pages,weights) if w])
+            if angular:
+                centers = np.angle(np.nanmean(np.exp(1j*factor*x),axis=1))/factor
+                overall = _circular_mean(centers,factor)
+                dispersion = _circular_mad(centers,overall,factor)
+                residual = _delta(x,centers[:,None],factor)
+                raw_center = np.angle(np.nanmean(np.exp(1j*factor*raw[indices])))/factor
             else:
-                overall = float(np.median(centre_values))
-                dispersion = float(np.median(np.abs(centre_values - overall)))
-            page_mads = []
-            for centre in centres.values():
-                page_values = np.asarray(list(centre["page_medians"].values()))
-                if len(page_values) > 1:
-                    if kind == "circular":
-                        page_mads.append(np.median(np.abs(np.angle(
-                            np.exp(1j * (page_values - centre["center"]))))))
-                    else:
-                        page_mads.append(np.median(np.abs(page_values - centre["center"])))
-            if not page_mads:
-                continue
-            raw_values = [row[feature] for row in sample if row.get(feature) is not None]
-            records.append((overall, dispersion, float(np.median(page_mads)),
-                            float(np.median(raw_values))))
+                centers = np.nanmedian(x,axis=1)
+                overall = np.median(centers)
+                dispersion = np.median(np.abs(centers-overall))
+                residual = x-centers[:,None]
+                raw_center = np.nanmedian(raw[indices])
+            records.append((overall, dispersion,
+                            np.median(np.nanmedian(abs(residual),axis=1)),raw_center))
         estimates[feature] = {
             "records": np.asarray(records).reshape(-1, 4),
             "multiplicities": np.asarray(multiplicities, dtype=int).reshape(-1, len(pages)),
@@ -897,6 +904,8 @@ def bootstrap_intervals(rows, features, seed=59, debug_runs=200, formal_runs=100
     workers = int(workers)
     if workers <= 1:
         return _bootstrap_intervals_serial(rows, features, seed, debug_runs, formal_runs)
+    if not features:
+        return [], {}
     if workers > len(features):
         workers = len(features)
     formal, selected = _bootstrap_features(features)
@@ -1720,7 +1729,8 @@ def _rank(values, ascending=True):
     result = np.full(len(values), np.nan)
     valid = np.flatnonzero(np.isfinite(values))
     if len(valid):
-        result[valid] = np.argsort(np.argsort(values[valid])) + 1
+        from scipy.stats import rankdata
+        result[valid] = rankdata(values[valid] if ascending else -values[valid], method="min")
     return result
 
 
@@ -1761,7 +1771,7 @@ def build_feature_evidence(summary, distances, variance, predictions, leave_labe
         interval = interval_map.get((feature, "mad_of_label_centres"), {})
         evidence.append({
             **summary_row,
-            "unit": ("pixel" if any(hint in feature.lower() for hint in ("_px", "perimeter", "width", "height"))
+            "unit": ("degree" if feature=="vertical_slant_deg" else "pixel" if any(hint in feature.lower() for hint in ("_px", "perimeter", "width", "height"))
                      else "radian" if summary_row["kind"] == "circular" else
                      "count" if summary_row["kind"] == "discrete" else "dimensionless_or_source_unit"),
             "same_label_cross_page_median_abs": same.get("median_abs"),
@@ -1809,7 +1819,10 @@ def build_feature_evidence(summary, distances, variance, predictions, leave_labe
 
 
 def _figure_provenance(destination, name, rows, **parameters):
-    return {"source": str(destination / "tables" / name), "rows": len(rows),
+    return {"source": ("models/combined/full_train/loadings.csv" if name=="loadings.csv"
+                       else "tables/"+name),
+            "members": "tables/sample_features.csv", "displayed_features": sorted(
+                {r["feature"] for r in rows if "feature" in r}), "rows": len(rows),
             "selection": "all eligible rows unless a stated top-k display filter is used",
             "parameters": parameters, "holdout_features": 0}
 
@@ -1820,26 +1833,26 @@ def make_figures(destination, summary, evidence, ablation, bootstrap, full):
     ordered = sorted(summary, key=lambda row: (row["layer"] != "high_coverage",
                                                row["layer"] != "primary", row["samples"]),
                      reverse=True)
-    display = ordered[:30]
+    display = sorted(summary, key=lambda v:v["missing_n"], reverse=True)[:30]
     fig, axis = plt.subplots(figsize=(10, max(6, len(display) * .28)))
     positions = np.arange(len(display))
     axis.barh(positions - .2, [row["samples"] for row in display], height=.4, label="samples")
-    axis.barh(positions + .2, [row["pages"] for row in display], height=.4, label="pages")
+    axis.barh(positions + .2, [row["missing_n"] for row in display], height=.4, label="missing")
     axis.set_yticks(positions, [row["feature"] for row in display], fontsize=8)
     axis.invert_yaxis()
-    axis.set(xlabel="count", title="Training-page feature coverage (top 30 by layer and sample count)")
+    axis.set(xlabel="count", title="Training-page feature coverage (30 highest missing counts)")
     axis.legend()
     fig.tight_layout()
     save_figure(fig, destination / "figures/coverage.png",
                 _figure_provenance(destination, "feature_evidence.csv", display,
-                                   display_filter="top 30 by predefined coverage layer then samples"))
-    candidates = [row for row in evidence if row["label_prediction_median_scaled_error"] is not None]
+                                   display_filter="30 highest missing counts"))
+    candidates = [row for row in evidence if row["kind"]=="continuous" and row["label_prediction_median_scaled_error"] is not None]
     candidates = sorted(candidates, key=lambda row: row["label_prediction_median_scaled_error"])[:20]
     fig, axis = plt.subplots(figsize=(10, max(6, len(candidates) * .3)))
     positions = np.arange(len(candidates))
     axis.barh(positions - .2, [row["label_prediction_median_scaled_error"] for row in candidates],
               height=.4, label="same-label centre")
-    axis.barh(positions + .2, [row["type_prediction_median_scaled_error"] or np.nan
+    axis.barh(positions + .2, [row["type_prediction_median_scaled_error"] if row["type_prediction_median_scaled_error"] is not None else np.nan
                                for row in candidates], height=.4, label="character-type baseline")
     axis.set_yticks(positions, [row["feature"] for row in candidates], fontsize=8)
     axis.invert_yaxis()
@@ -1851,18 +1864,19 @@ def make_figures(destination, summary, evidence, ablation, bootstrap, full):
                                    display_filter="20 lowest same-label scaled errors; all folds retained"))
     intervals = [row for row in evidence if row["mad_of_label_centres_ci_low"] is not None]
     intervals = sorted(intervals, key=lambda row: row["bootstrap_tier"] != "formal")[:20]
-    fig, axis = plt.subplots(figsize=(10, max(6, len(intervals) * .3)))
+    fig, axis = plt.subplots(figsize=(12, max(6, len(intervals) * .3)))
     for index, row in enumerate(intervals):
         low, high = row["mad_of_label_centres_ci_low"], row["mad_of_label_centres_ci_high"]
         axis.plot([low, high], [index, index], color="#2878b5")
         axis.scatter([row["mad_of_label_centres"]], [index], color="#d62728", s=20)
-    axis.set_yticks(range(len(intervals)), [row["feature"] for row in intervals], fontsize=8)
+    axis.set_yticks(range(len(intervals)), [row["bootstrap_tier"]+" "+row["feature"] for row in intervals], fontsize=8)
     axis.invert_yaxis()
-    axis.set(xlabel="MAD of eligible label centres", title="Page-block bootstrap 95% intervals")
+    axis.set_xscale("symlog", linthresh=.001)
+    axis.set(xlabel="MAD of eligible label centres (source units, symlog)", title="Page-block bootstrap 95% intervals")
     fig.tight_layout()
     save_figure(fig, destination / "figures/intervals.png",
                 _figure_provenance(destination, "bootstrap_intervals.csv", intervals,
-                                   display_filter="up to 20 formal intervals; points are full-sample estimates"))
+                                   display_filter="formal first, up to 20 intervals; points are full-sample estimates"))
     fig, axis = plt.subplots(figsize=(11, 5))
     for group in sorted({row["group"] for row in ablation if row["fold"] != "full_train"}):
         rows = [row for row in ablation if row["group"] == group and row["fold"] != "full_train"]
@@ -1888,7 +1902,7 @@ def make_figures(destination, summary, evidence, ablation, bootstrap, full):
         fig, axis = plt.subplots(figsize=(11, 7))
         for pc, color in ((1, "#2878b5"), (2, "#f2b134")):
             rows = [row for row in selected if row["pc"] == pc]
-            axis.barh([row["feature"] for row in rows], [row["loading"] for row in rows],
+            axis.barh([f"PC{pc} "+row["feature"] for row in rows], [row["loading"] for row in rows],
                       label=f"PC{pc}", color=color, alpha=.75)
         axis.set_xlabel("effective loading after block variance balancing")
         axis.set_title(f"{model['group']} full-training PCA loadings (up to 12 per PC)")
@@ -1918,6 +1932,14 @@ def make_figures(destination, summary, evidence, ablation, bootstrap, full):
                                    note="fold sign alignment and bootstrap multiplicity are saved separately"))
 
 
+def _other_errors(predictions, omitted):
+    grouped = defaultdict(list)
+    for row in predictions:
+        if row["character_type"] != omitted:
+            grouped[row["feature"]].append(row["abs_error"])
+    return grouped
+
+
 def run(run):
     """Execute EXP12 and write the complete training-page evidence pack."""
     run = Path(run)
@@ -1935,11 +1957,20 @@ def run(run):
     label_page, summary, centers = summarize_labels(rows, features, min_pages, min_samples)
     _write(destination / "tables/label_page.csv", label_page)
     _write(destination / "tables/eligibility.csv", summary)
+    relaxed = fit_centers(rows, features, 3, 6)
+    _write(destination / "tables/relaxed_coverage.csv", [
+        dict(feature=f, primary=len(centers["labels"][f]),
+             min3pages6samples=len(relaxed["labels"][f])) for f in features])
+    del relaxed
     folds, predictions = leave_page_out(rows, features, min_pages, min_samples)
     _write(destination / "tables/folds.csv", folds)
     _write(destination / "tables/predictions.csv", predictions)
     leave_label = leave_label_out(rows, features)
     _write(destination / "tables/leave_label_out.csv", leave_label)
+    _write(destination / "tables/leave_type_out.csv", [
+        dict(excluded_type=t,feature=f,other_type_median_abs_error=median(errors),n=len(errors))
+        for t in sorted({r["character_type"] for r in rows})
+        for f,errors in _other_errors(leave_label,t).items()])
     distances = distance_summary(rows, features, centers, seed=config.get("seed", 59))
     _write(destination / "tables/distances.csv", distances)
     perturbation, perturbation_failures = perturbation_summary(run, features)
@@ -1964,7 +1995,10 @@ def run(run):
         **{f"feature_{index}_{name}": value["records"] if name == "records" else value["multiplicities"]
            for index, (feature, value) in enumerate(bootstrap.items())
            for name in ("records", "multiplicities")})
-    full, ablation, model_failures, pca_bootstrap = run_pca_models(
+    from .fusion_pca import run_pca_models as fit_models
+    pca_source = Path(__file__).with_name("fusion_pca.py")
+    (destination / "fusion_pca.py").write_bytes(pca_source.read_bytes())
+    full, ablation, model_failures, pca_bootstrap = fit_models(
         rows, features, destination, config)
     if not full:
         raise ValueError("no full-training PCA group could be fitted; evidence pack is incomplete")
@@ -2033,10 +2067,10 @@ def run(run):
 ## 实际结果
 
 - 跨页同字比较、同页异字比较和同样本扰动分别保存，未合并成“辨识力”。
-- 固定效应只报告嵌套模型 partial R² 和 SS，不冒称 ICC。圆量用角度统计，离散量用众数一致率。
+- 固定效应只报告嵌套模型 partial R² 和 SS，不冒称 ICC。轴向角按半周比较。离散量另报众数一致率，距离用页中位数。仅纳入 EXP01 valid 的配对，阈值和形态学扰动逐法另列。
 - 页块 bootstrap 的正式与调试区间逐项标记；PCA 重采样重复拟合资格、中心、尺度、截尾和分块平衡。
 - 完整模型组为 {sorted(full)}。逐折模型、有效 N、载荷、截尾、页得分和协方差均已保存。
-- 按三个独立维度筛选出的稳定候选如下。阈值只是预先设定的筛选工具，不是个人独有性证明：
+- 以下列出覆盖、扰动与同字跨页距离通过预设筛选的字段。同义列合并解读，离散量中位差为零仍可能有大量失配。阈值只是预先设定的筛选工具，不是个人独有性证明：
 
 {chr(10).join(top_lines) if top_lines else "- 当前没有同时满足覆盖与稳定性筛选的特征，保留“证据不足”。"}
 
@@ -2061,6 +2095,7 @@ PCA 的零尺度残差按旧版口径置零，并单独记录；这不表示测�
         "holdout_features_analyzed": 0, "prediction_rows": len(predictions),
         "prediction_pages": len(prediction_pages), "fixed_fold_recompute": "passed",
         "full_model_groups": sorted(full), "model_failures": len(model_failures),
+        "pca_source_sha256": digest(destination / "fusion_pca.py"),
         "bootstrap_features": len(bootstrap), "evidence_rows": len(evidence),
         "stable_candidates_by_preset_filter": len(stable_candidates),
         "sample_features_sha256": digest(destination / "tables/sample_features.csv"),

@@ -139,6 +139,54 @@ def make_fusion_run(run):
 
 
 class ProfileUnitTests(unittest.TestCase):
+    def test_primary_branch_not_overwritten_by_secondary_scale(self):
+        rows = make_rows()
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder)
+            add_variable_arrays(run, rows)
+            write_json(run / "config.json", {})
+            path = run / "exp06_curvature/tables/branch_metrics.csv"
+            with path.open("w", encoding="utf-8") as out:
+                out.write("sample_id,branch_id,status,scale_kind,sigma,pruned\n")
+                for row in rows:
+                    out.write(f"{row['sample_id']},0,ok,fixed,1.5,False\n")
+                    out.write(f"{row['sample_id']},0,short_or_invalid,relative_width,1.5,False\n")
+            failures = []
+            _, _, branches, _ = profile.build_indices(run, run / "exp14_profile", rows, failures)
+            self.assertFalse(failures)
+            self.assertTrue(all(row["profile_usable"] and row["pruned"] == "False"
+                                for row in branches))
+
+    def test_scaled_threshold_does_not_fall_back_to_raw_error(self):
+        candidates = [{"feature": "aspect", "kind": "continuous"}]
+        rows = make_rows()
+        predictions = {"aspect": [dict(row, covered="1", held_page=row["page_id"],
+                                       abs_error=1, scaled_abs_error="") for row in rows]}
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder)
+            write_json(run / "config.json", {})
+            write_json(run / "run.json", {})
+            plan = profile.build_validation_plan(run, run, rows, candidates, predictions, candidates)
+            self.assertEqual(plan["confirmatory_family_size"], 0)
+            self.assertIsNone(plan["candidates"][0]["threshold"]["q95_of_training_fold_medians"])
+
+    def test_axial_z_and_order(self):
+        rows = make_rows()
+        names = ["axis_rad", "vertical_slant_deg", "aspect", "curvature_k"]
+        for i, row in enumerate(rows):
+            row["vertical_slant_deg"] = 89 if i % 2 else -89
+            row["axis_rad"] = np.deg2rad(row["vertical_slant_deg"])
+        with tempfile.TemporaryDirectory() as folder:
+            dst = Path(folder)
+            (dst / "arrays").mkdir()
+            pages = sorted({row["page_id"] for row in rows})
+            masks, _, _ = profile.build_normalization(dst, rows, names, pages, {})
+            with self.assertRaisesRegex(ValueError, "sample index order"):
+                profile.write_feature_vectors(dst, rows, names, masks, rows[::-1])
+            values, _ = profile.write_feature_vectors(dst, rows, names, masks, rows)
+            z = values["full_train_label_z"]
+            np.testing.assert_allclose(z[:, 0], z[:, 1], atol=1e-8)
+
     def test_stable_filter_uses_all_three_requirements(self):
         evidence = [
             {"feature": "pass", "layer": "primary",

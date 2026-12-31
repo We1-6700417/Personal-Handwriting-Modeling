@@ -21,9 +21,11 @@ from .profile_common import (
     read_table, save_figure, table, write_json,
 )
 from .profile_repeatability import (
-    LOCAL_HINTS, _feature_kind, fit_centers, model_feature_groups, normalise_rows,
+    _feature_kind, _phase_factor, fit_centers, normalise_rows,
     validate_training_rows,
 )
+from . import fusion_pca
+from .fusion_pca import model_feature_groups
 
 
 TITLE = "Personal Handwriting Mathematical Profile v1.0（训练页探索版）"
@@ -71,7 +73,7 @@ def feature_definition(feature):
     name = feature
     source = "EXP12 sample_features"
     for prefix, experiment in (
-            ("legacy_", "baseline"), ("qc_", "EXP01"), ("curvature_", "EXP06"),
+            ("topology_", "EXP05"), ("legacy_", "baseline"), ("qc_", "EXP01"), ("curvature_", "EXP06"),
             ("orientation_", "EXP07"), ("bending_", "EXP08"),
             ("branch_width_", "EXP09"), ("width_", "EXP09"), ("fourier_", "EXP03/04")):
         if name.startswith(prefix):
@@ -89,8 +91,18 @@ def feature_definition(feature):
         "median_abs_k": ("可用骨架分支上 |κ| 的弧长加权中位数，κ=(x′y″−y′x″)/v³；单位为原图像素的倒数。", "局部曲率"),
         "bending_energy": ("B=L∫κ²ds，在连续有效弧段积分；无量纲。", "局部弯曲"),
         "orientation_m2": ("M₂=ΣΔs·exp(2iθ)/ΣΔs 的模，θ 为无向切线角；无量纲。", "局部方向"),
-        "center_cell_emptiness": ("归一化九宫格中心格留白指标；按上游掩膜投影定义。", "内部结构"),
-        "hole_area_fraction": ("孔洞面积占规定前景与孔洞总面积的比例；无量纲。", "内部结构"),
+        "center_cell_emptiness": ("1−中心格墨迹面积/A，表示落在九宫格中心以外的墨迹比例。", "内部结构"),
+        "hole_area_fraction": ("内部孔洞总面积/A，A 为前景像素数。此比值可大于 1。", "内部结构"),
+        "area": ("A=ΣI，为前景像素数，单位 px²。", "整体几何"),
+        "width_px": ("全骨架到最近背景像素中心的距离乘二，取中位数，单位 px。", "局部宽度"),
+        "foreground_components": ("前景八邻域连通分量数。", "拓扑"),
+        "components": ("前景连通分量数。", "拓扑"),
+        "holes": ("内部孔洞总数。", "拓扑"),
+        "euler": ("前景连通分量数减内部孔洞数。", "拓扑"),
+        "branches": ("原始骨架图分支数。", "拓扑"),
+        "endpoints": ("骨架像素图中度为 1 的顶点数。", "拓扑"),
+        "junction_pixels": ("骨架像素图中度大于 2 的顶点数。", "拓扑"),
+        "isolated": ("骨架像素图中度为 0 的顶点数。", "拓扑"),
     }
     if name in exact:
         text, family = exact[name]
@@ -109,7 +121,7 @@ def feature_definition(feature):
         (r"(curv|kappa|bend|arc_chord|frenet|sign_changes)",
          "在平滑、弧长重采样且有效的无歧义骨架分支上计算的曲率或连续弧段量。", "局部曲率"),
         (r"(angle|axis_rad|direction_rad|theta|phase|slant)",
-         "由切向量或主轴得到的角量；统计时按模 2π 或模 π 的圆统计处理。", "方向"),
+         "切向量或主轴角，模 π 统计，度数列按 180° 周期处理。", "方向"),
         (r"(width|stroke)",
          "以精确掩膜距离变换或其沿弧长汇总得到的宽度近似，w≈2D；单位为原图像素。", "局部宽度"),
         (r"(grid_|projection_|center_|left_|right_|top_|bottom_)",
@@ -141,12 +153,12 @@ def _load_predictions_for_features(path, features):
     return grouped
 
 
-def _representative_errors(rows):
+def _representative_errors(rows, required_metric=None):
     scaled_rows = [row for row in rows if row.get("covered") == "1" and
                    _number(row.get("scaled_abs_error")) is not None]
-    metric = "scaled_abs_error" if scaled_rows else "abs_error"
-    usable = scaled_rows or [row for row in rows if row.get("covered") == "1" and
-                             _number(row.get("abs_error")) is not None]
+    metric = required_metric or ("scaled_abs_error" if scaled_rows else "abs_error")
+    usable = [row for row in rows if row.get("covered") == "1" and
+              _number(row.get(metric)) is not None]
     usable.sort(key=lambda row: (
         _number(row.get(metric)), row["sample_id"]))
     if not usable:
@@ -297,11 +309,9 @@ def build_normalization(destination, rows, features, pages, config):
     global_failures = []
     for group in GROUPS:
         selected = groups[group]
-        if group == "combined":
-            # EXP12 concatenates the global and local blocks in that order.
-            selected = [feature for feature in
-                        groups["global_shape"] + groups["local"]
-                        if feature in groups["combined"]]
+        model_path = destination.parent / "exp12_fusion/models" / group / "full_train_global/parameters.json"
+        if model_path.is_file():
+            selected = read(model_path)["features"]
         try:
             kept, _, median, scale = _global_parameters(rows, selected)
         except ValueError as error:
@@ -333,7 +343,8 @@ def build_normalization(destination, rows, features, pages, config):
         "global_centres_sha256": digest(destination / "tables/global_normalization.csv"),
         "rules": {
             "continuous_or_discrete": "z=(x−c)/s; discrete values never enter Gaussian PCA",
-            "circular": "error=arg(exp(i(x−c))); centre and scale use EXP12 circular statistics",
+            "circular": "error=arg(exp(i f (x−c)))/f in original units",
+            "phase_factor": {f: _phase_factor(f) for f in features if _feature_kind(f) == "circular"},
             "label_centre": "median of per-page medians; equal page weight; training fold only",
             "scale": "1.4826×median absolute deviation, with EXP12 fallback and zero-scale flag",
             "global_scale": "complete-case robust scale on the rows retained for that model group",
@@ -454,13 +465,21 @@ def build_indices(run, destination, whitelist, failures):
     curvature_path = run / "exp06_curvature/tables/array_index.csv"
     curvature_arrays = {}
     curvature_status = {}
+    pruned = {}
+    sigma = float(read(run / "config.json").get("curvature", {}).get("legacy_sigma", 1.5))
     if curvature_path.is_file():
         curvature_arrays = {row["sample_id"]: row for row in read_table(curvature_path)}
         curvature_source = run / "exp06_curvature/tables/branch_metrics.csv"
         if curvature_source.is_file():
-            curvature_status = {
-                (row["sample_id"], str(row["branch_id"])): row.get("status")
-                for row in read_table(curvature_source)}
+            with curvature_source.open(encoding="utf-8-sig", newline="") as stream:
+                for row in csv.DictReader(stream):
+                    if row.get("scale_kind", "fixed") != "fixed" or float(row.get("sigma", sigma)) != sigma:
+                        continue
+                    key = row["sample_id"], row["branch_id"]
+                    if key in curvature_status:
+                        raise ValueError(f"duplicate primary branch {key}")
+                    curvature_status[key] = row.get("status")
+                    pruned[key] = row.get("pruned")
     width_path = run / "exp09_width/tables/width.csv"
     width_available = set()
     if width_path.is_file():
@@ -469,6 +488,7 @@ def build_indices(run, destination, whitelist, failures):
                     (_number(row.get("width_sample_count")) or 0) > 0):
                 width_available.add((row["sample_id"], str(row["branch_id"])))
     branch_rows = []
+    keys_by_sample = {}
     for row in branches:
         sid = row["sample_id"]
         meta = metadata.get(sid)
@@ -489,9 +509,11 @@ def build_indices(run, destination, whitelist, failures):
         has_width = ((sid, str(bid)) in width_available and
                      (run / f"exp09_width/arrays/{sid}.npz").is_file())
         curvature_source = curvature_arrays.get(sid, {})
-        curvature_keys = json.loads(curvature_source.get("array_keys", "[]"))
+        if sid not in keys_by_sample:
+            keys_by_sample[sid] = set(json.loads(curvature_source.get("array_keys", "[]")))
+        curvature_keys = keys_by_sample[sid]
         if status == "ok" and (not curvature_source.get("array_path") or
-                               f"branch{bid}_s" not in curvature_keys):
+                               not {f"branch{bid}_s", f"branch{bid}_kappa"} <= curvature_keys):
             status = "missing_curvature_array"
             failures.append({"sample_id": sid, "stage": "branch_curvature_index",
                              "reason": "curvature status is ok but prepared array is missing",
@@ -502,7 +524,7 @@ def build_indices(run, destination, whitelist, failures):
         branch_rows.append({
             **{key: meta[key] for key in META_FIELDS},
             "branch_id": bid, "branch_global_id": f"{sid}:branch:{bid}",
-            "closed": row.get("closed"), "pruned": row.get("pruned"),
+            "closed": row.get("closed"), "pruned": pruned.get((sid, str(bid))) or row.get("pruned"),
             "length_px": _number(row.get("length_px")),
             "array_path": row.get("array_path"), "points_key": row.get("points_key"),
             "curvature_array_path": curvature_arrays.get(sid, {}).get("array_path", ""),
@@ -562,6 +584,8 @@ def _model_pack(run):
 
 
 def write_feature_vectors(destination, rows, features, masks, whitelist):
+    if [row["sample_id"] for row in rows] != [row["sample_id"] for row in whitelist]:
+        raise ValueError("feature rows differ from sample index order")
     # normalise_rows has already converted source strings to floats or None.
     raw = np.asarray([[np.nan if row.get(feature) is None else float(row[feature])
                        for feature in features] for row in rows], dtype=float)
@@ -589,7 +613,8 @@ def write_feature_vectors(destination, rows, features, masks, whitelist):
             if zero:
                 full_z[row_index, column] = 0.0
             elif circular:
-                error = np.angle(np.exp(1j * (value - center)))
+                factor = _phase_factor(feature)
+                error = np.angle(np.exp(1j * factor * (value - center))) / factor
                 full_z[row_index, column] = error / scale if scale > 0 else np.nan
             else:
                 full_z[row_index, column] = (value - center) / scale if scale > 0 else np.nan
@@ -611,7 +636,7 @@ def write_feature_vectors(destination, rows, features, masks, whitelist):
             if row["sample_id"] not in kept_ids:
                 continue
             for column, feature in enumerate(selected):
-                value = raw[row_index, features.index(feature)]
+                value = raw[row_index, indices[column]]
                 scale = parameters["scale"][column]
                 matrix[row_index, column] = (
                     0.0 if scale == 0 else (value - parameters["median"][column]) / scale)
@@ -668,7 +693,7 @@ def write_schema(destination, features, models, masks, ring_rows, branch_rows, s
         "normalization": {
             "path": "normalization.json", "centre_table": "tables/normalization_centres.csv",
             "global_table": "tables/global_normalization.csv",
-            "apply_rule": "use full_train centres for future held-out pages; never refit on held-out data",
+            "apply_rule": "Use full_train univariate centres for single-feature predictions only. For PCA use group full_train/parameters.json, no refit.",
             "discrete_rule": "counts and discrete topology do not enter Gaussian PCA",
         },
         "ragged_contours": {
@@ -754,8 +779,8 @@ def build_claims(rows, features, evidence, candidates, prediction_rows, models,
                 "这是个人样本内的重复性候选，不是独有特征。"),
             "mathematical_definition": definition["definition"],
             "estimand_definition": (
-                "同字跨页距离按标签内页中位数计算；扰动为同一样本处理前后绝对差。"
-                "连续量 scaled error=|x−c_label|/s_label，圆量先取模 2π 最短角差。"),
+                "同字跨页取页中位数差绝对值的中位数。扰动取各有效方法的配对绝对差中位数再取中位数。两者均除以合格标签正尺度的中位数。"
+                "连续量 scaled error=|x−c_label|/s_label，圆量先取模 π（度数列模 180°）最短角差。"),
             "estimate_and_interval": {
                 "same_sample_perturbation_median_scaled": _number(row.get("same_sample_perturbation_median_scaled")),
                 "same_label_cross_page_median_scaled": _number(row.get("same_label_cross_page_median_scaled")),
@@ -808,7 +833,7 @@ def build_claims(rows, features, evidence, candidates, prediction_rows, models,
                 chosen = ordered[int(round((len(ordered) - 1) * probability))]
                 score_examples.append({key: chosen.get(key) for key in
                                        ("sample_id", "page_id", "label", "pc1", "pc2")})
-        clips = [row for row in clipping if row.get("group") == group]
+        clips = [row for row in clipping if row.get("group") == group and row.get("fold") == "full_train"]
         claims.append({
             "id": f"C{offset:03d}", "status": "training_exploratory_model",
             "group": group,
@@ -883,10 +908,12 @@ def build_validation_plan(run, destination, rows, candidates, prediction_rows, e
     plan_rows = []
     for rank, row in enumerate(candidates):
         feature = row["feature"]
-        _, fold_medians = _representative_errors(prediction_rows.get(feature, []))
-        values = [item["median_error"] for item in fold_medians]
-        threshold = float(np.quantile(values, .95)) if len(values) >= 3 else None
         kind = row.get("kind")
+        metric = "abs_error" if kind == "discrete" else "scaled_abs_error"
+        _, fold_medians = _representative_errors(prediction_rows.get(feature, []), metric)
+        values = [item["median_error"] for item in fold_medians]
+        threshold = (float(np.quantile(values, .95))
+                     if len(values) >= 3 and sum(i["samples"] for i in fold_medians) >= 10 else None)
         confirmatory = rank < 12 and threshold is not None and kind != "discrete"
         plan_rows.append({
             "feature": feature, "definition": feature_definition(feature),
@@ -896,8 +923,8 @@ def build_validation_plan(run, destination, rows, candidates, prediction_rows, e
                 "非方向性复现：留出页同标签中心误差不超过训练折导出的上限；"
                 "若误差更大、方向相反或覆盖不足，均须原样报告。"),
             "error_definition": (
-                "circular: |arg(exp(i(x−c_label)))|/s_label" if kind == "circular" else
-                "discrete: raw |x−mode_label|; no Gaussian scaled test" if kind == "discrete" else
+                f"axial: |arg(exp(i f (x−c_label)))|/(f s_label), f={_phase_factor(feature)}" if kind == "circular" else
+                "discrete: raw |x−c_label|; no Gaussian scaled test" if kind == "discrete" else
                 "continuous: |x−c_label|/s_label"),
             "training_support": {"pages": _number(row.get("pages")),
                                  "samples": _number(row.get("samples")),
@@ -915,13 +942,14 @@ def build_validation_plan(run, destination, rows, candidates, prediction_rows, e
                            "median of held-page medians of scaled absolute error (page-equal)"),
                 "q95_of_training_fold_medians": threshold,
                 "basis": "95th percentile of leave-one-training-page-out fold medians; no held-out information",
-                "status": "defined" if threshold is not None else "insufficient_training_folds",
+                "status": "defined" if threshold is not None else "insufficient_training_support",
             },
             "coverage_rule": {
                 "minimum_scored_samples": 10, "minimum_scored_pages": 3,
                 "held_pages_available": 5,
                 "below_rule": "report undercovered; do not claim replication or failure",
                 "unseen_labels": "report separately; never borrow a label centre from another label",
+                "zero_scale": "exclude from scaled comparisons and report separately; no raw error fallback",
             },
             "secondary_comparison": (
                 "report same-label versus character-type median error and their ratio with "
@@ -935,7 +963,7 @@ def build_validation_plan(run, destination, rows, candidates, prediction_rows, e
         "configuration_sha256": digest(run / "config.json"),
         "code_commit": git_state().get("head"),
         "code_hashes": [{"path": path.name, "sha256": digest(path)}
-                        for path in sorted(Path(__file__).parent.glob("profile_*.py"))],
+                        for path in sorted([*Path(__file__).parent.glob("profile_*.py"), Path(fusion_pca.__file__)])],
         "training_model_files": model_files,
         "normalization_interface": "exp14_profile/normalization.json",
         "training_scope": {"pages": pages, "samples": len(rows),
@@ -945,7 +973,9 @@ def build_validation_plan(run, destination, rows, candidates, prediction_rows, e
         "authorization": "requires explicit user instruction after this lock",
         "future_output_root": "outputs/meso_validation_v1/<run_id>",
         "source_link": "source.json must contain training_run, plan_sha256 and lock_sha256",
-        "transform_rule": "apply full_train centres, scales, clipping and PCA only; no refitting",
+        "transform_rule": ("For univariate prediction use normalization_centres.csv full_train rows. "
+                           "For PCA use group-specific full_train/parameters.json on complete cases. "
+                           "Never refit or apply the univariate z matrix as PCA input."),
         "candidates": plan_rows,
         "confirmatory_family_size": sum(row["selection"] == "confirmatory" for row in plan_rows),
         "multiplicity": (
@@ -1010,7 +1040,7 @@ def lock_release(run, destination):
                      "bytes": path.stat().st_size, "sha256": digest(path)})
     table(run / "validation/locked_files.csv", rows)
     code = [{"path": path.name, "sha256": digest(path)}
-            for path in sorted(Path(__file__).parent.glob("profile_*.py"))]
+            for path in sorted([*Path(__file__).parent.glob("profile_*.py"), Path(fusion_pca.__file__)])]
     lock = {
         "status": "locked", "locked_utc": datetime.now().astimezone().isoformat(),
         "training_run": run.name, "validation_executed": False,
@@ -1057,31 +1087,36 @@ def make_profile_figure(destination, evidence, candidates, models, claims):
     plt.rcParams["axes.unicode_minus"] = False
     fig, axes = plt.subplots(2, 2, figsize=(13, 9))
     colors = {"high_coverage": "#2878b5", "primary": "#f2b134", "exploratory": "#999999"}
-    for layer in ("high_coverage", "primary", "exploratory"):
-        rows = [row for row in evidence if row.get("layer") == layer]
-        if rows:
-            axes[0, 0].scatter([_number(row.get("samples")) or 0 for row in rows],
-                               [_number(row.get("pages")) or 0 for row in rows],
-                               s=18, alpha=.65, label=layer, color=colors[layer])
-    axes[0, 0].set(xscale="log", xlabel="valid samples (log)", ylabel="training pages",
-                   title="A  Coverage by preset layer")
+    layers = sorted({row["layer"] for row in evidence})
+    counts = [[int(row["samples"]) for row in evidence if row["layer"] == layer]
+              for layer in layers]
+    axes[0, 0].hist(counts, bins=16, stacked=True, label=layers,
+                    color=[colors.get(layer, "#999999") for layer in layers])
+    axes[0, 0].set(xlabel="valid samples per feature", ylabel="number of features",
+                   title=f"A  Coverage of {len(evidence)} measured features")
     axes[0, 0].legend(fontsize=8)
     display = candidates[:10]
     if display:
         y = np.arange(len(display))
         axes[0, 1].barh(y - .18, [
-            _number(row.get("same_sample_perturbation_median_scaled")) or np.nan for row in display],
+            _number(row.get("same_sample_perturbation_median_scaled")) for row in display],
             height=.36, label="perturbation")
         axes[0, 1].barh(y + .18, [
-            _number(row.get("same_label_cross_page_median_scaled")) or np.nan for row in display],
+            _number(row.get("same_label_cross_page_median_scaled")) for row in display],
             height=.36, label="same-label cross-page")
         axes[0, 1].set_yticks(y, [row["feature"] for row in display], fontsize=8)
         axes[0, 1].axvline(1, color="#d62728", linestyle="--", linewidth=1)
-        axes[0, 1].legend(fontsize=8)
+        axes[0, 1].legend(fontsize=8, loc="lower center", bbox_to_anchor=(.5, -0.25), ncol=2)
     else:
-        axes[0, 1].text(.5, .5, "No stable candidate\nunder the preset filter",
-                        ha="center", va="center", transform=axes[0, 1].transAxes)
-    axes[0, 1].set(title="B  Preset stability screen", xlabel="median scaled change")
+        both = sum(all(_number(row.get(field)) is not None for field in
+                       ("same_sample_perturbation_median_scaled", "same_label_cross_page_median_scaled"))
+                   for row in evidence)
+        bars = axes[0, 1].barh(["missing comparison", "both measured", "passed"],
+                               [len(evidence)-both, both, 0], color=["#999999","#2878b5","#138766"])
+        axes[0, 1].bar_label(bars, padding=3)
+        axes[0, 1].margins(x=.15)
+    axes[0, 1].set(title="B  Preset stability screen",
+                   xlabel="median scaled change" if display else "number of features (none passed)")
     if models:
         x = np.arange(len(models))
         pc1 = [model["parameters"]["explained_ratio"][0] for model in models.values()]
@@ -1096,22 +1131,26 @@ def make_profile_figure(destination, evidence, candidates, models, claims):
     else:
         axes[1, 0].text(.5, .5, "No full-training model available", ha="center",
                         va="center", transform=axes[1, 0].transAxes)
-    comparison = sorted(candidates, key=lambda row: (
-        _number(row.get("same_label_cross_page_median_scaled")) or np.inf))[:8]
+    paired = [row for row in candidates or evidence if all(
+        _number(row.get(field)) is not None for field in
+        ("same_label_cross_page_median_scaled", "different_label_same_page_median_scaled"))]
+    comparison = sorted(paired, key=lambda row: (
+        _number(row.get("same_label_cross_page_median_scaled"))))[:8]
     if comparison:
         y = np.arange(len(comparison))
         axes[1, 1].barh(y - .18, [
-            _number(row.get("same_label_cross_page_median_scaled")) or np.nan for row in comparison],
+            _number(row.get("same_label_cross_page_median_scaled")) for row in comparison],
             height=.36, label="same-label cross-page")
         axes[1, 1].barh(y + .18, [
-            _number(row.get("different_label_same_page_median_scaled")) or np.nan for row in comparison],
+            float(row.get("different_label_same_page_median_scaled") or "nan") for row in comparison],
             height=.36, label="different-label same-page")
         axes[1, 1].set_yticks(y, [row["feature"] for row in comparison], fontsize=8)
-        axes[1, 1].legend(fontsize=8)
+        axes[1, 1].legend(fontsize=8, loc="lower center", bbox_to_anchor=(.5, -0.25), ncol=2)
     else:
         axes[1, 1].text(.5, .5, "Evidence insufficient", ha="center", va="center",
                         transform=axes[1, 1].transAxes)
-    axes[1, 1].set(title="D  Two separate distance comparisons",
+    axes[1, 1].set(title=("D  Two separate distance comparisons" if candidates else
+                          "D  Descriptive distances only (no stable candidates)"),
                    xlabel="median absolute change / label scale")
     for axis in axes.ravel():
         axis.grid(axis="x", alpha=.15)
@@ -1123,10 +1162,11 @@ def make_profile_figure(destination, evidence, candidates, models, claims):
                     "exp12_fusion/tables/ablation.csv"],
         "claim_ids": [claim["id"] for claim in claims],
         "panels": {
-            "A": "all evidence rows", "B": "up to 10 stable candidates by preset rank",
-            "C": "all available full_train groups", "D": "up to 8 stable candidates by cross-page change",
+            "A": "all evidence rows, 16 bins", "B": [row["feature"] for row in display] or "screen counts",
+            "C": list(models), "D": [row["feature"] for row in comparison],
         },
-        "threshold": "dashed line at 1 is a preset filter, not a population benchmark",
+        "selection": "B first 10 candidates in preset order. D first 8 paired comparisons ordered by cross-page change among candidates or, if none, all measured features.",
+        "threshold": "1 is a preset filter, not a population benchmark",
         "counterexamples": "linked through claims.json; no failing row removed",
     }
     save_figure(fig, destination / "figures/profile.png", provenance)
@@ -1154,8 +1194,9 @@ def run(run):
     prediction_rows = _load_predictions_for_features(
         fusion / "tables/predictions.csv", [row["feature"] for row in candidates])
     models, failures = _model_pack(run)
-    masks, _, global_failures = build_normalization(
+    masks, centre_records, global_failures = build_normalization(
         destination, rows, features, sorted({row["page_id"] for row in rows}), config)
+    del centre_records
     failures.extend(global_failures)
     sample_rows, ring_rows, branch_rows, exceptions = build_indices(
         run, destination, whitelist, failures)
@@ -1226,13 +1267,15 @@ def run(run):
 ## 首屏：范围、结果与未验证项
 
 - 数据范围为 `{run.name}` 的 **{len(rows)} 个训练样本、{len({row['page_id'] for row in rows})} 页、{len({row['label'] for row in rows})} 个标签、{len(features)} 项数值特征**。留出页仅登记元数据，未计算特征、未选择示例、未拟合参数。
-- 预设筛选得到 **{len(candidates)} 个训练页稳定候选**，其中整体几何或结构 {stable_global} 个、局部笔画 {len(candidates) - stable_global} 个。完整 PCA 组为 {sorted(models) or '无'}。
+- 预设筛选得到 **{len(candidates)} 列训练页稳定候选**，其中整体几何或结构 {stable_global} 个、局部笔画 {len(candidates) - stable_global} 个。完整 PCA 组为 {sorted(models) or '无'}。
 - 稳定只表示当前本人样本中的测量与重复性，**没有人群独有性对照**。{len(non_claims)} 项特征未入选不等于被证明不稳定，逐项原因见 `claims.json`。
 - 留出页、跨课程、其他书写者、生成能力、笔顺、速度和压力均未验证。平均曲线和 PCA 得分是统计表示，不是真实书写轨迹。
 
 ## 估计量与证据
 
-对连续量，同标签中心预测误差为 `|x−c_label|/s_label`；圆量使用模 2π 最短角差，离散拓扑使用众数一致率。中心为页中位数的中位数，页等权。扰动、同字跨页和异字同页是三种不同比较，不合成为总分。筛选阈值 1 只是预设工具。
+对连续量，同标签中心预测误差为 `|x−c_label|/s_label`；圆量使用模 π（度数列模 180°）最短角差，离散拓扑另报众数一致率，验证计划使用原始绝对误差。中心为页中位数的中位数，页等权。扰动、同字跨页和异字同页是三种不同比较，不合成为总分。两项筛选距离均除以合格标签中非零稳健尺度的中位数，阈值均为 1。扰动先按方法取有效样本绝对差的中位数，再对方法取中位数。详见 [分方法配对](../exp12_fusion/tables/perturbation_summary.csv)。
+
+同一拓扑量可来自多个算法列。连通分量、孔洞和分叉像素按各自定义合并解读。计数的中位差为零允许大量个例发生变化。零尺度组不参加标准化误差比较。调试区间仅用于描述。各 PCA 组采用不同完整案例，不能把解释比例差异全部归因于特征选择。
 
 {chr(10).join(candidate_lines) if candidate_lines else '当前没有特征同时满足覆盖与稳定性筛选，结论为“证据不足”。'}
 

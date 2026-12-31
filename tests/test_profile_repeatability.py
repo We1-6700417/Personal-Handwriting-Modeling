@@ -26,6 +26,24 @@ def make_rows(pages=6, repeats=2, labels=("A", "B")):
 
 
 class RepeatabilityTests(unittest.TestCase):
+    def test_axial_degrees_and_conditional_angles(self):
+        self.assertEqual(stats._feature_kind("orientation_vertical_conditional_direction"),"circular")
+        self.assertEqual(stats._feature_kind("hole_area_fraction"),"continuous")
+        self.assertAlmostEqual(stats._delta(-89,89,stats._phase_factor("vertical_slant_deg")),2)
+        self.assertAlmostEqual(stats._delta(.1,np.pi-.1,stats._phase_factor("axis_rad")),.2)
+
+    def test_bootstrap_page_votes(self):
+        rows = make_rows(12,3)
+        _, data = stats.bootstrap_intervals(rows,["aspect"],formal_runs=12)
+        for w, rec in zip(data["aspect"]["multiplicities"],data["aspect"]["records"]):
+            if sum(w>0)<5:
+                self.assertTrue(np.isnan(rec).all())
+                continue
+            pm = [float(np.median([r["aspect"] for r in rows
+                     if r["page_id"]==p and r["label"]=="A"]))
+                  for p in sorted({r["page_id"] for r in rows})]
+            self.assertAlmostEqual(rec[0],np.median(np.repeat(pm,w))+.5)
+
     def test_normalisation_does_not_impute_and_excludes_metadata(self):
         rows = make_rows(2, 1, ("A",))
         rows[0]["aspect"] = None
@@ -258,8 +276,9 @@ class RepeatabilityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "exp01_qc/tables/sensitivity.csv"
             table(path, [
-                {"sample_id": "a", "method": "155", "aspect": 1},
-                {"sample_id": "a", "method": "erode", "aspect": 1.2},
+                {"sample_id": "a", "method": "155", "aspect": 1, "valid":True},
+                {"sample_id": "a", "method": "erode", "aspect": 1.2, "valid":True},
+                {"sample_id": "a", "method":"erode", "aspect":99, "valid":False},
             ])
             summaries, _ = stats.perturbation_summary(folder, ["aspect"])
             self.assertAlmostEqual(summaries[0]["median_abs_change"], .2)
