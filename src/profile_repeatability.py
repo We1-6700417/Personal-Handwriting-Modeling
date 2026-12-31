@@ -1023,14 +1023,43 @@ def fit_group_model(rows, group, features, standardization="label", clip=5.0):
     # Obtain a common complete-case set before fitting either block.
     common = fit_pca(rows, selected, standardization, clip)
     common_rows = common["kept"]
-    blocks = []
-    for block_name in ("global_shape", "local"):
-        block_features = [feature for feature in selected_groups[block_name] if feature in selected]
-        if not block_features:
-            continue
-        block = fit_pca(common_rows, block_features, standardization, clip)
-        block["balance_scale"] = float(np.sqrt(block["eigenvalues"].sum()))
-        blocks.append(block)
+
+    def fit_blocks(cases):
+        fitted = []
+        for block_name in ("global_shape", "local"):
+            block_features = [
+                feature for feature in selected_groups[block_name] if feature in selected]
+            if not block_features:
+                continue
+            block = fit_pca(cases, block_features, standardization, clip)
+            block["balance_scale"] = float(np.sqrt(block["eigenvalues"].sum()))
+            fitted.append(block)
+        return fitted
+
+    # A block re-estimates label eligibility on the common complete cases.  The
+    # intersection with the other blocks can remove pages that supported a label
+    # in the initial all-row centre fit.  Re-fit until every block uses exactly
+    # the same ordered sample IDs; otherwise raw_z, scores and clipping would be
+    # silently misaligned even though each individual block is numerically valid.
+    blocks = fit_blocks(common_rows)
+    for _ in range(len(common_rows) + 1):
+        expected_ids = [row["sample_id"] for row in common_rows]
+        if all([row["sample_id"] for row in block["kept"]] == expected_ids
+               for block in blocks):
+            break
+        common_ids = set(expected_ids)
+        for block in blocks:
+            common_ids.intersection_update(row["sample_id"] for row in block["kept"])
+        common_rows = [row for row in common_rows if row["sample_id"] in common_ids]
+        if not common_rows:
+            raise ValueError("no common rows remain after block eligibility alignment")
+        blocks = fit_blocks(common_rows)
+    else:
+        raise ValueError("block complete-case alignment did not converge")
+    expected_ids = [row["sample_id"] for row in common_rows]
+    if any([row["sample_id"] for row in block["kept"]] != expected_ids
+           for block in blocks):
+        raise ValueError("block sample IDs differ after complete-case alignment")
     if not blocks:
         raise ValueError("no nonempty PCA block")
     balanced = np.column_stack([
@@ -1175,6 +1204,10 @@ def _save_pca_model(destination, model, reference=None):
                                 ("held_page", model["held"], model.get("held_raw_z"))):
         if matrix is None:
             continue
+        if matrix.shape != (len(rows), len(model["features"])):
+            raise ValueError(
+                f"PCA clipping matrix shape {matrix.shape} does not match "
+                f"{len(rows)} rows and {len(model['features'])} features")
         for row_index, row in enumerate(rows):
             for column, feature in enumerate(model["features"]):
                 if abs(matrix[row_index, column]) > model["clip"]:

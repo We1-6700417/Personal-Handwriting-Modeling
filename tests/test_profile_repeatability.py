@@ -173,6 +173,37 @@ class RepeatabilityTests(unittest.TestCase):
         self.assertEqual(model["effective_components"].shape,
                          (model["components"].shape[0], len(model["features"])))
 
+    def test_block_pca_realigns_when_common_cases_remove_label_support(self):
+        rows = make_rows(pages=7, repeats=3, labels=("A", "B"))
+        for row in rows:
+            row["occupancy"] = 1.0 + .01 * int(row["page_id"][1:])
+            if row["label"] == "A":
+                if row["page_id"] in ("P5", "P6"):
+                    row["aspect"] = None
+                if row["page_id"] in ("P3", "P4"):
+                    row["occupancy"] = None
+        # Each feature initially covers at least five pages for A.  Their
+        # common complete cases retain only P1, P2 and P7, so both blocks must
+        # exclude A before constructing the fused matrices.
+        model = stats.fit_group_model(
+            rows, "combined", ["aspect", "occupancy", "curvature_k"])
+        expected_ids = [row["sample_id"] for row in model["kept"]]
+        self.assertEqual(len(expected_ids), 21)
+        self.assertEqual({row["label"] for row in model["kept"]}, {"B"})
+        self.assertEqual(model["raw_z"].shape, (21, 3))
+        for block in model["blocks"]:
+            self.assertEqual([row["sample_id"] for row in block["kept"]], expected_ids)
+        with tempfile.TemporaryDirectory() as folder:
+            stats._save_pca_model(Path(folder) / "model", model)
+
+    def test_save_pca_model_rejects_clipping_row_mismatch(self):
+        model = stats.fit_group_model(
+            make_rows(), "combined", ["aspect", "curvature_k"])
+        model["raw_z"] = model["raw_z"][:-1]
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(ValueError, "clipping matrix shape"):
+                stats._save_pca_model(Path(folder) / "model", model)
+
     def test_direct_pca_sign_alignment_keeps_loadings_and_scores_together(self):
         rows = make_rows()
         model = stats.fit_group_model(rows, "global_shape", ["aspect", "curvature_k"])
