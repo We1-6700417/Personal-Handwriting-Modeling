@@ -1,0 +1,158 @@
+{
+  "seed": 59,
+  "pins": {
+    "checkpoint.json": "76af032846b888a71c86fa332123319d87a039cf418b37e9698f3637c1625484",
+    "index.json": "82aa42aa88e0f0c7e57876ca294a77ca81fec96704e2e76c55955bb08983d03e",
+    "validation/lock.json": "3893eb6982ea3bbaace39729098492e831dc08227ff8848455ffe25aa271367f",
+    "inputs/train_ids.csv": "6d14a83450e2aedf0f8a90b2b49147b133065cef43d152722c8663dd4964b613"
+  },
+  "scales": [
+    1.5,
+    1,
+    2.5,
+    "relative_width"
+  ],
+  "min_points": 16,
+  "min_length": 15,
+  "eligibility": {
+    "main": [
+      5,
+      10
+    ],
+    "high_pages": 10,
+    "relaxed": [
+      2,
+      4
+    ]
+  },
+  "bootstrap": 1000,
+  "refits": 200,
+  "min_valid_fraction": 0.9,
+  "thresholds": [
+    145,
+    155,
+    165
+  ],
+  "match": {
+    "max_cost": 1.5,
+    "d": 0.75,
+    "e": 1,
+    "ratio": [
+      0.67,
+      1.5
+    ],
+    "margin": 0.15,
+    "sensitivity": [
+      0.8,
+      1.2
+    ],
+    "review_min": 30,
+    "precision": 0.95,
+    "coverage": 0.7
+  },
+  "fpca": {
+    "n": [
+      128,
+      64,
+      256
+    ],
+    "rank": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      0.95
+    ],
+    "axis": 0.9
+  },
+  "directions": {
+    "windows": [
+      20,
+      15,
+      25
+    ],
+    "grids": [
+      3,
+      5
+    ],
+    "resultant": 0.1
+  },
+  "primitives": {
+    "ratio": 0.9,
+    "improvement": 0.1,
+    "minimum": [
+      30,
+      5,
+      5
+    ]
+  },
+  "turns": {
+    "degrees": [
+      30,
+      20,
+      40
+    ],
+    "widths": [
+      1.5,
+      1,
+      2
+    ],
+    "coherence": 0.8
+  },
+  "width": {
+    "step": 0.25,
+    "filters": [
+      1,
+      0.5,
+      1.5
+    ]
+  },
+  "spectrum": {
+    "n": [
+      512,
+      256
+    ],
+    "windows": [
+      [
+        2,
+        32
+      ],
+      [
+        3,
+        16
+      ],
+      [
+        4,
+        64
+      ]
+    ],
+    "min_orders": 8,
+    "min_r2": 0.9,
+    "min_delta": 4,
+    "max_dbeta": 0.2
+  },
+  "layout": {
+    "grids": [
+      32,
+      16,
+      64
+    ],
+    "valley": 0.5,
+    "min_mass": 0.2,
+    "tolerance": 0.05
+  },
+  "evidence": {
+    "pairs": 100,
+    "pages": 5,
+    "Q": [
+      0.5,
+      0.25,
+      0.75
+    ],
+    "labels": 10,
+    "held_pages": 12,
+    "positive": 0.75
+  },
+  "validation_executed": false
+}
