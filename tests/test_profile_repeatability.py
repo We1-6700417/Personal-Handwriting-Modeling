@@ -141,6 +141,22 @@ class RepeatabilityTests(unittest.TestCase):
         np.testing.assert_array_equal(estimates["aspect"]["records"], other["aspect"]["records"])
         self.assertTrue((estimates["aspect"]["multiplicities"].sum(axis=1) == 6).all())
 
+    def test_parallel_bootstrap_matches_serial_including_feature_index(self):
+        rows = make_rows()
+        features = ["aspect", "curvature_k"]
+        serial_intervals, serial = stats.bootstrap_intervals(
+            rows, features, debug_runs=3, formal_runs=3, workers=1)
+        parallel_intervals, parallel = stats.bootstrap_intervals(
+            rows, features, debug_runs=3, formal_runs=3, workers=2)
+        self.assertEqual(serial_intervals, parallel_intervals)
+        self.assertEqual(list(serial), list(parallel))
+        for feature in features:
+            np.testing.assert_array_equal(serial[feature]["records"],
+                                          parallel[feature]["records"])
+            np.testing.assert_array_equal(serial[feature]["multiplicities"],
+                                          parallel[feature]["multiplicities"])
+            self.assertEqual(serial[feature]["requested"], parallel[feature]["requested"])
+
     def test_pca_zero_scale_and_transform(self):
         rows = make_rows()
         model = stats.fit_pca(rows, ["aspect", "curvature_k"], min_pages=5, min_samples=10)

@@ -9,6 +9,7 @@ from itertools import combinations_with_replacement
 from pathlib import Path
 import csv
 import json
+import os
 
 import matplotlib
 matplotlib.use("Agg")
@@ -792,7 +793,8 @@ def _bootstrap_features(features):
     return (preferred, preferred + remaining[:max(0, 40 - len(preferred))])
 
 
-def bootstrap_intervals(rows, features, seed=59, debug_runs=200, formal_runs=1000):
+def _bootstrap_intervals_serial(rows, features, seed=59, debug_runs=200,
+                                formal_runs=1000, feature_index_offset=0):
     """Page-block bootstrap of label centres and same-label page dispersion.
 
     Eligibility and robust scales are recomputed in every draw. Formal 1000-run
@@ -804,7 +806,8 @@ def bootstrap_intervals(rows, features, seed=59, debug_runs=200, formal_runs=100
                     for page in pages}
     formal, selected = _bootstrap_features(features)
     intervals, estimates = [], {}
-    for feature_index, feature in enumerate(selected):
+    for relative_index, feature in enumerate(selected):
+        feature_index = feature_index_offset + relative_index
         kind = _feature_kind(feature)
         requested = formal_runs if feature in formal else debug_runs
         rng = np.random.default_rng(np.random.SeedSequence([seed, feature_index, 1207]))
@@ -872,6 +875,40 @@ def bootstrap_intervals(rows, features, seed=59, debug_runs=200, formal_runs=100
                 "interval_tier": "formal" if feature in formal else "debug",
                 "status": "ok" if len(finite) else "no_finite_draw",
             })
+    return intervals, estimates
+
+
+def _bootstrap_parallel(arguments):
+    """Compute one feature in a worker without changing its serial RNG stream."""
+    rows, features, seed, debug_runs, formal_runs, feature_index = arguments
+    return _bootstrap_intervals_serial(
+        rows, features, seed=seed, debug_runs=debug_runs, formal_runs=formal_runs,
+        feature_index_offset=feature_index)
+
+
+def bootstrap_intervals(rows, features, seed=59, debug_runs=200, formal_runs=1000,
+                        workers=1):
+    """Run independent feature bootstraps optionally in separate processes.
+
+    The feature list, original feature indices, page draws and output order are
+    identical for every worker count.  This changes only execution concurrency,
+    never the formal/debug sample counts or the per-feature random streams.
+    """
+    workers = int(workers)
+    if workers <= 1:
+        return _bootstrap_intervals_serial(rows, features, seed, debug_runs, formal_runs)
+    if workers > len(features):
+        workers = len(features)
+    formal, selected = _bootstrap_features(features)
+    # A single-feature call preserves membership in the formal family.  Passing
+    # the original list position preserves SeedSequence([seed, index, 1207]).
+    arguments = [(rows, [feature], seed, debug_runs, formal_runs, index)
+                 for index, feature in enumerate(selected)]
+    from concurrent.futures import ProcessPoolExecutor
+    with ProcessPoolExecutor(max_workers=workers) as executor:
+        parts = list(executor.map(_bootstrap_parallel, arguments))
+    intervals = [row for part, _ in parts for row in part]
+    estimates = {feature: value for _, part in parts for feature, value in part.items()}
     return intervals, estimates
 
 
@@ -1852,7 +1889,8 @@ def run(run):
     intervals, bootstrap = bootstrap_intervals(
         rows, features, seed=config.get("seed", 59),
         debug_runs=int(statistics.get("bootstrap_debug", 200)),
-        formal_runs=int(statistics.get("bootstrap_formal", 1000)))
+        formal_runs=int(statistics.get("bootstrap_formal", 1000)),
+        workers=int(os.environ.get("HANDWRITING_BOOTSTRAP_WORKERS", "1")))
     _write(destination / "tables/bootstrap_intervals.csv", intervals)
     np.savez_compressed(
         destination / "arrays/bootstrap.npz",
