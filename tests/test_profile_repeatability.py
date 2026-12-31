@@ -157,6 +157,21 @@ class RepeatabilityTests(unittest.TestCase):
                                           parallel[feature]["multiplicities"])
             self.assertEqual(serial[feature]["requested"], parallel[feature]["requested"])
 
+    def test_parallel_pca_bootstrap_matches_serial(self):
+        rows = make_rows()
+        features = ["aspect", "curvature_k"]
+        pages = sorted({row["page_id"] for row in rows})
+        full = {group: stats.fit_group_model(rows, group, features)
+                for group in ("global_shape", "local")}
+        serial, serial_weights = stats.pca_bootstrap(
+            rows, features, pages, full, 59, 3, 5.0, workers=1)
+        parallel, parallel_weights = stats.pca_bootstrap(
+            rows, features, pages, full, 59, 3, 5.0, workers=2)
+        self.assertEqual(serial, parallel)
+        self.assertEqual(list(serial_weights), list(parallel_weights))
+        for key in serial_weights:
+            np.testing.assert_array_equal(serial_weights[key], parallel_weights[key])
+
     def test_pca_zero_scale_and_transform(self):
         rows = make_rows()
         model = stats.fit_pca(rows, ["aspect", "curvature_k"], min_pages=5, min_samples=10)

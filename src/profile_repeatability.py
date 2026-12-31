@@ -1546,6 +1546,58 @@ def prepare_sample_features(run):
     return output
 
 
+def _pca_bootstrap_group(arguments):
+    """Run one group's fixed page draws and return only reproducible summaries."""
+    rows, features, group, draws, pages, reference_components, clip = arguments
+    output, multiplicities = [], {}
+    for draw_index, multiplicity in enumerate(draws):
+        sample = []
+        for page in pages:
+            sample.extend([row for row in rows if row["page_id"] == page] * multiplicity[page])
+        try:
+            model = fit_group_model(sample, group, features, "label", clip)
+        except (ValueError, np.linalg.LinAlgError):
+            output.append({"group": group, "draw": draw_index, "valid": 0})
+            continue
+        dots = np.diag(model["components"][:2] @ reference_components[:2].T)
+        angles = np.rad2deg(np.linalg.svd(
+            model["components"][:2] @ reference_components[:2].T, compute_uv=False))
+        output.append({
+            "group": group, "draw": draw_index, "valid": 1,
+            "pc1_abs_cos": float(abs(dots[0])),
+            "pc2_abs_cos": float(abs(dots[1])) if len(dots) > 1 else None,
+            "subspace_max_angle_deg": float(angles.max())})
+        multiplicities[f"{group}_{draw_index}"] = [multiplicity[page] for page in pages]
+    return group, output, multiplicities
+
+
+def pca_bootstrap(rows, features, pages, full, seed, runs, clip, workers=1):
+    """Repeat page-block PCA with identical RNG order for every worker count."""
+    workers = int(workers)
+    rng = np.random.default_rng(seed)
+    jobs = []
+    # Consume the original group/draw RNG sequence in the parent.  Worker count
+    # therefore cannot change page draws, order, reference signs or valid flags.
+    for group, reference in full.items():
+        draws = []
+        for _ in range(runs):
+            draw = rng.choice(pages, len(pages), replace=True)
+            draws.append({page: int((draw == page).sum()) for page in pages})
+        jobs.append((rows, features, group, draws, pages,
+                     reference["components"], clip))
+    if workers <= 1:
+        parts = [_pca_bootstrap_group(job) for job in jobs]
+    else:
+        from concurrent.futures import ProcessPoolExecutor
+        with ProcessPoolExecutor(max_workers=min(workers, len(jobs))) as executor:
+            parts = list(executor.map(_pca_bootstrap_group, jobs))
+    bootstrap_rows, multiplicities = [], {}
+    for _, records, weights in parts:
+        bootstrap_rows.extend(records)
+        multiplicities.update(weights)
+    return bootstrap_rows, multiplicities
+
+
 def run_pca_models(rows, features, destination, config):
     pages = sorted({row["page_id"] for row in rows})
     groups = model_feature_groups(features)
@@ -1611,29 +1663,10 @@ def run_pca_models(rows, features, destination, config):
                                  "reason": str(error), "affects_downstream": group})
     # Page-block PCA stability. Every draw repeats eligibility, centres, scales,
     # clipping and the block-balanced PCA.
-    bootstrap_rows, multiplicities = [], {}
-    runs = int(statistics.get("pca_bootstrap_runs", 200))
-    rng = np.random.default_rng(seed)
-    for group, reference in full.items():
-        for draw_index in range(runs):
-            draw = rng.choice(pages, len(pages), replace=True)
-            multiplicity = {page: int((draw == page).sum()) for page in pages}
-            sample = []
-            for page in pages:
-                sample.extend([row for row in rows if row["page_id"] == page] * multiplicity[page])
-            try:
-                model = fit_group_model(sample, group, features, "label", clip)
-            except (ValueError, np.linalg.LinAlgError):
-                bootstrap_rows.append({"group": group, "draw": draw_index, "valid": 0})
-                continue
-            dots = np.diag(model["components"][:2] @ reference["components"][:2].T)
-            angles = np.rad2deg(np.linalg.svd(
-                model["components"][:2] @ reference["components"][:2].T, compute_uv=False))
-            bootstrap_rows.append({"group": group, "draw": draw_index, "valid": 1,
-                                   "pc1_abs_cos": float(abs(dots[0])),
-                                   "pc2_abs_cos": float(abs(dots[1])) if len(dots) > 1 else None,
-                                   "subspace_max_angle_deg": float(angles.max())})
-            multiplicities[f"{group}_{draw_index}"] = [multiplicity[page] for page in pages]
+    bootstrap_rows, multiplicities = pca_bootstrap(
+        rows, features, pages, full, seed,
+        int(statistics.get("pca_bootstrap_runs", 200)), clip,
+        workers=int(os.environ.get("HANDWRITING_PCA_BOOTSTRAP_WORKERS", "1")))
     if multiplicities:
         np.savez_compressed(destination / "arrays/pca_bootstrap.npz",
                             page_names=np.asarray(pages, dtype=str), **multiplicities)
